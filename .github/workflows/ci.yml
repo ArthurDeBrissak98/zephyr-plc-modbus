@@ -1,0 +1,23 @@
+name: Zephyr CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: zephyrprojectrtos/zephyr-build:v0.26.7
+
+    steps:
+    - uses: actions/checkout@v3
+
+    - name: Initialize West
+      run: |
+        west init -l .
+        west update
+
+    - name: Build application
+      run: west build -p always -b qemu_riscv64 app
