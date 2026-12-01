@@ -53,10 +53,20 @@ python3 scripts/build.py build
 
 В отдельном терминале, пока симулятор запущен:
 
-```bash
-pip install pymodbus
-python3 scripts/smoke_test.py
+```powershell
+py -m pip install pymodbus
+py scripts\smoke_test.py
 ```
+
+Быстрая проверка одной строкой (pymodbus 3.16+ требует именованных аргументов):
+
+```powershell
+py -c "from pymodbus.client import ModbusTcpClient; c = ModbusTcpClient('127.0.0.1', port=1502); c.connect(); print(c.read_holding_registers(address=0, count=3, device_id=1).registers); c.close()"
+```
+
+> В pymodbus 3.16 `count` и `device_id` стали keyword-only. Старый вызов
+> `read_holding_registers(0, 3)` падает с `TypeError` — это ограничение
+> библиотеки, а не сервера.
 
 ## Порт
 
