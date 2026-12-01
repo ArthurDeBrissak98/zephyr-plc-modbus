@@ -1,188 +1,305 @@
+/*
+ * Modbus TCP server for the PLC simulator (native_sim).
+ *
+ * Implemented after the canonical Zephyr sample
+ * samples/subsys/modbus/tcp_server, using the raw-ADU Modbus interface plus
+ * a plain TCP socket. On native_sim the socket is provided by the offloaded
+ * (nsos) driver, so the server is reachable on the host loopback interface.
+ */
+
 #include "modbus_server.h"
+
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/modbus/modbus.h>
 #include <zephyr/net/socket.h>
+
+#include <zephyr/posix/arpa/inet.h>
+#include <zephyr/posix/unistd.h>
+
+#include <errno.h>
 #include <string.h>
 
-LOG_MODULE_REGISTER(modbus_server, LOG_LEVEL_DBG);
+LOG_MODULE_REGISTER(modbus_server, LOG_LEVEL_INF);
 
-#define MODBUS_PORT 502
-#define IFACE_IDX 0
+/* Holding-register map exposed to Modbus clients.
+ *
+ *   0 -> setpoint RPM (read/write)
+ *   1 -> current RPM  (read only)
+ *   2 -> FSM state    (read only)
+ *   5 -> command register (write only: 1 = start, 2 = stop, 3 = reset)
+ */
+#define REG_SETPOINT_RPM   0
+#define REG_CURRENT_RPM    1
+#define REG_STATE          2
+#define REG_COMMAND        5
+
+#define CMD_START          1
+#define CMD_STOP           2
+#define CMD_RESET          3
+
+/* Modbus RAW interfaces are named "RAW_0", "RAW_1", ... by the subsystem. */
+#define MODBUS_IFACE_NAME  "RAW_0"
 
 static struct plc_state_t *plc_ptr;
-static int client_fd = -1;
 
-// Define thread stack and thread structure
-K_THREAD_STACK_DEFINE(modbus_stack, 2048);
-struct k_thread modbus_thread;
+/* Response handed over from the Modbus workqueue to the TCP thread. */
+static struct modbus_adu tx_adu;
+K_SEM_DEFINE(response_ready, 0, 1);
 
-// Колбэк чтения Holding Registers (FC03)
+/*
+ * K_THREAD_DEFINE starts the TCP thread at boot, possibly before main() has
+ * initialized the Modbus interface. The thread waits on this semaphore so it
+ * never serves a request on an unconfigured interface.
+ */
+K_SEM_DEFINE(server_started, 0, 1);
+
 static int holding_reg_rd(uint16_t addr, uint16_t *reg)
 {
-    if (!plc_ptr) return -ENOTSUP;
-    
-    switch (addr) {
-        case 0: *reg = (uint16_t)plc_ptr->setpoint_rpm; break;
-        case 1: *reg = (uint16_t)plc_ptr->current_rpm; break;
-        case 2: *reg = (uint16_t)plc_ptr->state; break;
-        default: return -ENOTSUP;
-    }
-    return 0;
+	if (plc_ptr == NULL) {
+		return -ENODEV;
+	}
+
+	switch (addr) {
+	case REG_SETPOINT_RPM:
+		*reg = (uint16_t)plc_ptr->setpoint_rpm;
+		break;
+	case REG_CURRENT_RPM:
+		*reg = (uint16_t)plc_ptr->current_rpm;
+		break;
+	case REG_STATE:
+		*reg = (uint16_t)plc_ptr->state;
+		break;
+	default:
+		return -ENOTSUP;
+	}
+
+	return 0;
 }
 
-// Колбэк записи Holding Registers (FC06/FC16)
 static int holding_reg_wr(uint16_t addr, uint16_t reg)
 {
-    if (!plc_ptr) return -ENOTSUP;
-    
-    if (addr == 5) {
-        if (reg == 1) plc_cmd_start(plc_ptr);
-        else if (reg == 2) plc_cmd_stop(plc_ptr);
-        else if (reg == 3) plc_cmd_reset(plc_ptr);
-    }
-    return 0;
+	if (plc_ptr == NULL) {
+		return -ENODEV;
+	}
+
+	switch (addr) {
+	case REG_SETPOINT_RPM:
+		plc_ptr->setpoint_rpm = (float)reg;
+		break;
+	case REG_COMMAND:
+		switch (reg) {
+		case CMD_START:
+			plc_cmd_start(plc_ptr);
+			break;
+		case CMD_STOP:
+			plc_cmd_stop(plc_ptr);
+			break;
+		case CMD_RESET:
+			plc_cmd_reset(plc_ptr);
+			break;
+		default:
+			return -ENOTSUP;
+		}
+		break;
+	default:
+		return -ENOTSUP;
+	}
+
+	LOG_INF("Holding register write: addr=%u value=%u", addr, reg);
+
+	return 0;
 }
 
-static struct modbus_user_callbacks mbcb = {
-    .holding_reg_rd = holding_reg_rd,
-    .holding_reg_wr = holding_reg_wr,
+static struct modbus_user_callbacks mbs_cbs = {
+	.holding_reg_rd = holding_reg_rd,
+	.holding_reg_wr = holding_reg_wr,
 };
 
-// Колбэк отправки ответа по TCP
-static int raw_tx_cb(const int iface, const struct modbus_adu *adu, void *user_data)
+/*
+ * Called by the Modbus subsystem (from its workqueue) once a response ADU is
+ * ready. We stash it and wake the TCP thread, which owns the socket.
+ */
+static int server_raw_cb(const int iface, const struct modbus_adu *adu,
+			 void *user_data)
 {
-    ARG_UNUSED(iface);
-    int client = *(int *)user_data;
-    if (client < 0) return -EIO;
+	ARG_UNUSED(iface);
+	ARG_UNUSED(user_data);
 
-    // modbus_raw_put_header сам сформирует MBAP + FC заголовок
-    uint8_t header[MODBUS_MBAP_AND_FC_LENGTH];
-    modbus_raw_put_header(adu, header);
+	tx_adu.trans_id = adu->trans_id;
+	tx_adu.proto_id = adu->proto_id;
+	tx_adu.length = adu->length;
+	tx_adu.unit_id = adu->unit_id;
+	tx_adu.fc = adu->fc;
+	memcpy(tx_adu.data, adu->data,
+	       MIN(adu->length, sizeof(tx_adu.data)));
 
-    int ret = zsock_send(client, header, sizeof(header), 0);
-    if (ret < 0) return ret;
+	k_sem_give(&response_ready);
 
-    // Отправляем данные (если они есть)
-    if (adu->length > 0) {
-        ret = zsock_send(client, adu->data, adu->length, 0);
-        if (ret < 0) return ret;
-    }
-
-    return 0;
+	return 0;
 }
 
-// Поток обработки TCP-соединений
-void modbus_server_thread(void *arg1, void *arg2, void *arg3)
+static const struct modbus_iface_param server_param = {
+	.mode = MODBUS_MODE_RAW,
+	.server = {
+		.user_cb = &mbs_cbs,
+		.unit_id = 1,
+	},
+	.rawcb = {
+		.raw_tx_cb = server_raw_cb,
+		.user_data = NULL,
+	},
+};
+
+int modbus_server_init(struct plc_state_t *state)
 {
-    ARG_UNUSED(arg1); ARG_UNUSED(arg2); ARG_UNUSED(arg3);
-    
-    int server_fd = zsock_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (server_fd < 0) {
-        LOG_ERR("Socket create failed: %d", server_fd);
-        return;
-    }
+	int iface;
+	int err;
 
-    struct sockaddr_in addr = {
-        .sin_family = AF_INET,
-        .sin_port = htons(MODBUS_PORT),
-        .sin_addr = { .s_addr = htonl(INADDR_ANY) }
-    };
+	plc_ptr = state;
 
-    if (zsock_bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        LOG_ERR("Bind failed");
-        zsock_close(server_fd);
-        return;
-    }
+	iface = modbus_iface_get_by_name(MODBUS_IFACE_NAME);
+	if (iface < 0) {
+		LOG_ERR("Modbus interface %s not found (%d)",
+			MODBUS_IFACE_NAME, iface);
+		return iface;
+	}
 
-    if (zsock_listen(server_fd, 1) < 0) {
-        LOG_ERR("Listen failed");
-        zsock_close(server_fd);
-        return;
-    }
+	err = modbus_init_server(iface, server_param);
+	if (err < 0) {
+		LOG_ERR("Failed to init Modbus server: %d", err);
+		return err;
+	}
 
-    LOG_INF("Modbus TCP server listening on port %d", MODBUS_PORT);
+	LOG_INF("Modbus interface %s initialized", MODBUS_IFACE_NAME);
 
-    while (1) {
-        client_fd = zsock_accept(server_fd, NULL, NULL);
-        if (client_fd < 0) {
-            LOG_ERR("Accept failed: %d", client_fd);
-            continue;
-        }
+	/* Unblock the TCP thread now that the interface is configured. */
+	k_sem_give(&server_started);
 
-        LOG_INF("Client connected");
-
-        uint8_t rx_buf[CONFIG_MODBUS_RAW_ADU_MAX_LENGTH];
-        struct modbus_adu adu;
-
-        while (1) {
-            // Читаем MBAP заголовок (7 байт)
-            int n = zsock_recv(client_fd, rx_buf, MODBUS_MBAP_AND_FC_LENGTH, 0);
-            if (n <= 0) {
-                LOG_INF("Client disconnected");
-                break;
-            }
-
-            // Парсим заголовок
-            int rc = modbus_raw_get_header(&adu, rx_buf);
-            if (rc < 0) {
-                LOG_ERR("MBAP parse failed: %d", rc);
-                break;
-            }
-
-            // Читаем остальные данные если есть
-            if (adu.length > 0) {
-                n = zsock_recv(client_fd, rx_buf, adu.length, 0);
-                if (n <= 0) break;
-                memcpy(adu.data, rx_buf, adu.length);
-            }
-
-            // Обрабатываем запрос
-            rc = modbus_raw_submit_rx(IFACE_IDX, &adu);
-            if (rc < 0) {
-                LOG_ERR("Submit failed: %d", rc);
-                break;
-            }
-
-            // Отправляем ответ
-            rc = modbus_raw_tx(IFACE_IDX, raw_tx_cb, &client_fd);
-            if (rc < 0) {
-                LOG_ERR("TX failed: %d", rc);
-                break;
-            }
-        }
-
-        zsock_close(client_fd);
-        client_fd = -1;
-    }
+	return 0;
 }
 
-// Инициализация Modbus сервера
-int modbus_server_init(struct plc_state_t *plc)
+static int modbus_tcp_reply(int client, const struct modbus_adu *adu)
 {
-    plc_ptr = plc;
+	uint8_t header[MODBUS_MBAP_AND_FC_LENGTH];
 
-    // Инициализация интерфейса Modbus RAW ADU
-    int rc = modbus_raw_init(IFACE_IDX);
-    if (rc < 0) {
-        LOG_ERR("Modbus init failed: %d", rc);
-        return rc;
-    }
+	modbus_raw_put_header(adu, header);
 
-    rc = modbus_register_user_callbacks(IFACE_IDX, &mbcb, NULL);
-    if (rc < 0) {
-        LOG_ERR("Register callbacks failed: %d", rc);
-        return rc;
-    }
+	if (send(client, header, sizeof(header), 0) < 0) {
+		return -errno;
+	}
 
-    // Запуск потока сервера
-    k_thread_create(&modbus_thread, modbus_stack,
-                    K_THREAD_STACK_SIZEOF(modbus_stack),
-                    modbus_server_thread,
-                    NULL, NULL, NULL,
-                    K_PRIO_COOP(CONFIG_MODBUS_SERVER_THREAD_PRIORITY),
-                    0, K_NO_WAIT);
+	if (adu->length > 0 &&
+	    send(client, adu->data, adu->length, 0) < 0) {
+		return -errno;
+	}
 
-    LOG_INF("Modbus server initialized");
-    return 0;
+	return 0;
 }
+
+static int modbus_tcp_connection(int client, int iface)
+{
+	static struct modbus_adu rx_adu;
+	uint8_t header[MODBUS_MBAP_AND_FC_LENGTH];
+	int rc;
+
+	rc = recv(client, header, sizeof(header), MSG_WAITALL);
+	if (rc <= 0) {
+		return (rc == 0) ? -ENOTCONN : -errno;
+	}
+
+	modbus_raw_get_header(&rx_adu, header);
+
+	/* rx_adu.length is the data length only (unit id and FC excluded). */
+	if (rx_adu.length > 0) {
+		rc = recv(client, rx_adu.data, rx_adu.length, MSG_WAITALL);
+		if (rc <= 0) {
+			return (rc == 0) ? -ENOTCONN : -errno;
+		}
+	}
+
+	rc = modbus_raw_submit_rx(iface, &rx_adu);
+	if (rc < 0) {
+		LOG_ERR("Failed to submit raw ADU: %d", rc);
+		return -EIO;
+	}
+
+	if (k_sem_take(&response_ready, K_MSEC(1000)) != 0) {
+		LOG_ERR("Modbus response timeout");
+		modbus_raw_set_server_failure(&tx_adu);
+	}
+
+	return modbus_tcp_reply(client, &tx_adu);
+}
+
+static void modbus_server_thread(void *arg1, void *arg2, void *arg3)
+{
+	struct sockaddr_in bind_addr = {
+		.sin_family = AF_INET,
+		.sin_port = htons(CONFIG_APP_MODBUS_TCP_PORT),
+		.sin_addr.s_addr = htonl(INADDR_ANY),
+	};
+	int iface;
+	int serv;
+
+	ARG_UNUSED(arg1);
+	ARG_UNUSED(arg2);
+	ARG_UNUSED(arg3);
+
+	/* Wait until modbus_server_init() has configured the interface. */
+	k_sem_take(&server_started, K_FOREVER);
+
+	iface = modbus_iface_get_by_name(MODBUS_IFACE_NAME);
+	if (iface < 0) {
+		LOG_ERR("Modbus interface not available");
+		return;
+	}
+
+	serv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (serv < 0) {
+		LOG_ERR("socket() failed: %d", errno);
+		return;
+	}
+
+	if (bind(serv, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+		LOG_ERR("bind() failed on port %d: %d",
+			CONFIG_APP_MODBUS_TCP_PORT, errno);
+		close(serv);
+		return;
+	}
+
+	if (listen(serv, 5) < 0) {
+		LOG_ERR("listen() failed: %d", errno);
+		close(serv);
+		return;
+	}
+
+	LOG_INF("Modbus TCP server listening on 0.0.0.0:%d",
+		CONFIG_APP_MODBUS_TCP_PORT);
+
+	while (1) {
+		struct sockaddr_in client_addr;
+		socklen_t client_addr_len = sizeof(client_addr);
+		int client;
+		int rc;
+
+		client = accept(serv, (struct sockaddr *)&client_addr,
+				&client_addr_len);
+		if (client < 0) {
+			LOG_ERR("accept() failed: %d", errno);
+			continue;
+		}
+
+		LOG_INF("Client connected");
+
+		do {
+			rc = modbus_tcp_connection(client, iface);
+		} while (rc == 0);
+
+		close(client);
+		LOG_INF("Client disconnected (%d)", rc);
+	}
+}
+
+K_THREAD_DEFINE(modbus_tid, 4096, modbus_server_thread, NULL, NULL, NULL,
+		K_PRIO_PREEMPT(7), 0, 0);

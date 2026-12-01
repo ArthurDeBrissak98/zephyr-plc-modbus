@@ -1,0 +1,14 @@
+mainmenu "Zephyr PLC Modbus application"
+
+config APP_MODBUS_TCP_PORT
+	int "Modbus TCP listening port"
+	default 1502
+	help
+	  TCP port the Modbus server listens on.
+
+	  Defaults to 1502 instead of the standard 502 because binding a port
+	  below 1024 requires root on Linux/WSL (net.ipv4.ip_unprivileged_port_start
+	  is 1024 by default). Set this to 502 if you run the simulator as root,
+	  grant the binary cap_net_bind_service, or lower that sysctl.
+
+source "Kconfig.zephyr"

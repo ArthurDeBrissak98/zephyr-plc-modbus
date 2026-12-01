@@ -19,5 +19,18 @@ jobs:
         west init -l .
         west update
 
-    - name: Build application
-      run: west build -p always -b qemu_riscv64 app
+    - name: Build application (native_sim)
+      run: west build -p always -b native_sim app
+
+    - name: Smoke test Modbus TCP server
+      run: |
+        python3 -m pip install --quiet pymodbus
+        ./app/build/zephyr/zephyr.exe > /tmp/plc.log 2>&1 &
+        PLC_PID=$!
+        sleep 5
+        python3 scripts/smoke_test.py
+        RC=$?
+        kill $PLC_PID || true
+        echo "----- simulator log -----"
+        cat /tmp/plc.log
+        exit $RC
