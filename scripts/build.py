@@ -28,7 +28,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = PROJECT_ROOT / "app"
 BUILD_DIR = APP_DIR / "build"
 
-BOARD = "native_sim"
+# 64-bit variant: avoids the 32-bit (multilib) host libraries the default
+# native_sim target needs. This is the same board CI builds.
+BOARD = "native_sim/native/64"
 
 # The venv created by Zephyr's getting-started guide. The first existing
 # candidate wins; both are relative to the WSL home directory.

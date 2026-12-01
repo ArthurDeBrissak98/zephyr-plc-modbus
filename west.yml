@@ -1,0 +1,20 @@
+# West manifest for the Zephyr PLC Modbus application.
+#
+# Pins Zephyr to a released version so CI and local builds use the same tree.
+# Only the modules this application needs are fetched, which keeps
+# `west update` fast: native_sim is built with the host compiler and only
+# requires picolibc as an external module.
+manifest:
+  remotes:
+    - name: zephyrproject-rtos
+      url-base: https://github.com/zephyrproject-rtos
+
+  defaults:
+    remote: zephyrproject-rtos
+
+  projects:
+    - name: zephyr
+      revision: v4.5.0
+      import:
+        name-allowlist:
+          - picolibc

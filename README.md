@@ -27,11 +27,16 @@
 
 ## Требования
 
-Zephyr, west, SDK и venv живут в **WSL (Ubuntu)**. Из Windows команды
-проксируются в WSL автоматически.
+Zephyr, west и venv живут в **WSL (Ubuntu)**. Из Windows команды проксируются
+в WSL автоматически. Плата — `native_sim/native/64`; Zephyr SDK для неё не нужен,
+сборка идёт системным компилятором (нужны `cmake`, `ninja-build`,
+`device-tree-compiler`).
 
-- WSL с установленным Zephyr (workspace `~/zephyr`, venv `~/zephyrproject/.venv`)
+- WSL с Zephyr (workspace `~/zephyr`, venv `~/zephyrproject/.venv`)
 - Python 3.12+ (`pymodbus` для теста)
+
+Версия Zephyr зафиксирована в [`west.yml`](west.yml) (v4.5.0), поэтому локальная
+сборка и CI используют одно и то же дерево.
 
 ## Сборка и запуск
 
