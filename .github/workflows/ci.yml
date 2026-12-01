@@ -2,22 +2,76 @@ name: Zephyr CI
 
 on:
   push:
-    branches: [ main ]
   pull_request:
-    branches: [ main ]
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    container: zephyrprojectrtos/zephyr-build:v0.26.7
+    name: Build and smoke-test (native_sim)
+    runs-on: ubuntu-24.04
+
+    env:
+      # native_sim is compiled with the host compiler; no Zephyr SDK is needed.
+      # Without this, CMake insists on locating a Zephyr SDK and fails.
+      ZEPHYR_TOOLCHAIN_VARIANT: host
+      # Directory the repository is checked out into; also the west manifest repo.
+      APP_REPO: zephyr-plc-modbus
 
     steps:
-    - uses: actions/checkout@v3
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: ${{ env.APP_REPO }}
+          persist-credentials: false
 
-    - name: Initialize West
-      run: |
-        west init -l .
-        west update
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            device-tree-compiler \
+            gperf
 
-    - name: Build application
-      run: west build -p always -b qemu_riscv64 app
+      - name: Set up Python and west
+        run: |
+          python3 -m venv "$HOME/.venv"
+          "$HOME/.venv/bin/pip" install --upgrade pip
+          "$HOME/.venv/bin/pip" install west
+          echo "$HOME/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize west workspace
+        run: west init -l "$APP_REPO"
+
+      - name: Fetch Zephyr (version pinned in west.yml)
+        run: west update --narrow -o=--depth=1
+
+      - name: Install Zephyr Python requirements
+        run: |
+          west packages pip --install \
+            || python3 -m pip install -r zephyr/scripts/requirements.txt
+
+      - name: Build firmware (native_sim, 64-bit)
+        run: |
+          west build -p always -b native_sim/native/64 \
+            -d "$APP_REPO/app/build" "$APP_REPO/app"
+
+      - name: Smoke test Modbus TCP server
+        run: |
+          python3 -m pip install --quiet pymodbus
+
+          "./$APP_REPO/app/build/zephyr/zephyr.exe" > plc.log 2>&1 &
+          PLC_PID=$!
+          sleep 5
+
+          set +e
+          python3 "$APP_REPO/scripts/smoke_test.py"
+          RC=$?
+          set -e
+
+          kill "$PLC_PID" 2>/dev/null || true
+          echo "----- simulator log -----"
+          cat plc.log
+          exit $RC
