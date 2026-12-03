@@ -261,6 +261,20 @@ static void modbus_server_thread(void *arg1, void *arg2, void *arg3)
 		return;
 	}
 
+	/*
+	 * Allow immediate rebinding while a previous connection lingers in
+	 * TIME_WAIT. Without this, restarting the simulator fails to bind with
+	 * EADDRINUSE (112) until the old socket times out.
+	 */
+	{
+		int opt = 1;
+
+		if (setsockopt(serv, SOL_SOCKET, SO_REUSEADDR,
+			       &opt, sizeof(opt)) < 0) {
+			LOG_WRN("setsockopt(SO_REUSEADDR) failed: %d", errno);
+		}
+	}
+
 	if (bind(serv, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
 		LOG_ERR("bind() failed on port %d: %d",
 			CONFIG_APP_MODBUS_TCP_PORT, errno);

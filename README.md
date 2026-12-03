@@ -11,10 +11,13 @@
   (`IDLE`, `RUN`, `FAULT`), команды `START/STOP/RESET`, защита уставки под нагрузкой.
 - **Слой Modbus** — карта holding-регистров отдаёт состояние и принимает команды
   (Modbus TCP, режим RAW ADU).
-- **Хост** — Python-клиент `pymodbus` (`scripts/smoke_test.py`).
+- **Веб-дашборд (Flask)** — тёмный HMI: график уставки и оборотов, кнопки
+  `START/STOP/RESET`, индикатор состояния (`host/`).
+- **Тесты** — `scripts/smoke_test.py` (проверка Modbus), `scripts/build.py` (сборка).
 
 ### Поток данных
-Клиент → `pymodbus` → Modbus-сервер в Zephyr → FSM / модель насоса → регистры → обратно клиенту.
+Браузер → Flask (`host/dashboard.py`) → `pymodbus` → Modbus-сервер в Zephyr →
+FSM / модель насоса → регистры → обратно в дашборд.
 
 ## Карта регистров
 
@@ -33,7 +36,11 @@ Zephyr, west и venv живут в **WSL (Ubuntu)**. Из Windows команды
 `device-tree-compiler`).
 
 - WSL с Zephyr (workspace `~/zephyr`, venv `~/zephyrproject/.venv`)
-- Python 3.12+ (`pymodbus` для теста)
+- Python 3.12+ и зависимости хоста:
+
+```powershell
+py -m pip install -r requirements.txt
+```
 
 Версия Zephyr зафиксирована в [`west.yml`](west.yml) (v4.5.0), поэтому локальная
 сборка и CI используют одно и то же дерево.
@@ -72,6 +79,57 @@ py -c "from pymodbus.client import ModbusTcpClient; c = ModbusTcpClient('127.0.0
 > В pymodbus 3.16 `count` и `device_id` стали keyword-only. Старый вызов
 > `read_holding_registers(0, 3)` падает с `TypeError` — это ограничение
 > библиотеки, а не сервера.
+
+## Веб-дашборд (HMI)
+
+Пока симулятор запущен, во **втором** терминале:
+
+```powershell
+py host\dashboard.py
+```
+
+Откройте <http://127.0.0.1:8000>.
+
+Что показывает и умеет:
+
+- карточки **State** (`IDLE` / `RUN` / `FAULT`), **Target RPM**, **Current RPM**;
+- график уставки и текущих оборотов (Chart.js, последние 100 замеров);
+- кнопки **START / STOP / RESET**, которые пишут команду в регистр 5.
+
+Дашборд опрашивает Modbus раз в 0.5 с в фоновом потоке и хранит историю;
+браузер обновляется раз в секунду.
+
+### API
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| GET  | `/api/data` | текущие значения + история |
+| POST | `/api/command` | `{"command": 1\|2\|3}` → регистр 5 |
+| GET  | `/api/health` | 200 если связь с Modbus есть, иначе 503 |
+
+Пример:
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8000/api/command -H "Content-Type: application/json" -d '{\"command\":1}'
+```
+
+### Настройки
+
+Задаются переменными окружения:
+
+| Переменная | По умолчанию | Значение |
+|-----------|--------------|----------|
+| `MODBUS_HOST` | `127.0.0.1` | адрес Modbus-сервера |
+| `MODBUS_PORT` | `1502` | порт Modbus-сервера |
+| `DASHBOARD_HOST` | `127.0.0.1` | адрес веб-сервера |
+| `DASHBOARD_PORT` | `8000` | порт веб-сервера |
+| `POLL_INTERVAL` | `0.5` | период опроса Modbus, с |
+| `UI_REFRESH` | `1.0` | период обновления браузера, с |
+| `HISTORY_SIZE` | `100` | точек истории |
+
+Если Modbus-сервер недоступен, дашборд не падает: показывает `offline`,
+сохраняет последнюю историю и переподключается автоматически, когда сервер
+вернётся.
 
 ## Порт
 

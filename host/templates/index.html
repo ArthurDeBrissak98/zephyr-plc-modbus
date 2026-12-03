@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PLC HMI — Modbus TCP</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg:        #0d1117;
+    --panel:     #161b22;
+    --panel-2:   #1c2128;
+    --border:    #30363d;
+    --text:      #e6edf3;
+    --muted:     #8b949e;
+    --accent:    #58a6ff;
+    --green:     #3fb950;
+    --red:       #f85149;
+    --amber:     #d29922;
+    --font: "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: "Cascadia Mono", "SF Mono", Consolas, "Liberation Mono", monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 15px;
+  }
+
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 16px 24px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: .3px;
+  }
+
+  h1 span { color: var(--muted); font-weight: 400; }
+
+  .link-state {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+
+  .dot {
+    width: 9px; height: 9px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex: 0 0 auto;
+  }
+  .dot.online  { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.offline { background: var(--red);   box-shadow: 0 0 8px var(--red); }
+
+  main { padding: 24px; max-width: 1180px; margin: 0 auto; }
+
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 20px;
+  }
+
+  .card .label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 1.2px;
+    color: var(--muted);
+    margin-bottom: 10px;
+  }
+
+  .card .value {
+    font-family: var(--mono);
+    font-size: 34px;
+    font-weight: 600;
+    line-height: 1.1;
+  }
+
+  .card .unit { font-size: 15px; color: var(--muted); margin-left: 6px; }
+
+  .state-pill {
+    display: inline-block;
+    padding: 6px 18px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: 1.5px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+  }
+  .state-IDLE  { color: var(--muted); }
+  .state-RUN   { color: var(--green); border-color: var(--green); }
+  .state-FAULT { color: var(--red);   border-color: var(--red); }
+
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 20px;
+    margin-bottom: 24px;
+  }
+
+  .panel h2 {
+    margin: 0 0 16px;
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 1.2px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+
+  .chart-wrap { position: relative; height: 340px; }
+
+  .controls { display: flex; gap: 14px; flex-wrap: wrap; }
+
+  button {
+    flex: 1 1 140px;
+    padding: 16px 24px;
+    font-family: var(--font);
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: .6px;
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background .15s, border-color .15s, transform .05s;
+  }
+
+  button:hover:not(:disabled) { background: #22272e; }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+
+  #btn-start:hover:not(:disabled) { border-color: var(--green); color: var(--green); }
+  #btn-stop:hover:not(:disabled)  { border-color: var(--amber); color: var(--amber); }
+  #btn-reset:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+
+  .toast {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    max-width: 380px;
+    padding: 12px 18px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    font-size: 14px;
+    opacity: 0;
+    transform: translateY(10px);
+    transition: opacity .2s, transform .2s;
+    pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.error { border-color: var(--red); color: var(--red); }
+  .toast.ok    { border-color: var(--green); color: var(--green); }
+
+  footer {
+    padding: 0 24px 32px;
+    max-width: 1180px;
+    margin: 0 auto;
+    color: var(--muted);
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>PLC HMI <span>· Modbus TCP {{ modbus_host }}:{{ modbus_port }}</span></h1>
+  <div class="link-state">
+    <span id="link-dot" class="dot"></span>
+    <span id="link-text">connecting…</span>
+  </div>
+</header>
+
+<main>
+  <section class="cards">
+    <div class="card">
+      <div class="label">State</div>
+      <div><span id="state-pill" class="state-pill state-IDLE">—</span></div>
+    </div>
+    <div class="card">
+      <div class="label">Target RPM</div>
+      <div class="value"><span id="target">—</span><span class="unit">rpm</span></div>
+    </div>
+    <div class="card">
+      <div class="label">Current RPM</div>
+      <div class="value"><span id="current">—</span><span class="unit">rpm</span></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Speed trend (last {{ history_size }} samples)</h2>
+    <div class="chart-wrap"><canvas id="chart"></canvas></div>
+  </section>
+
+  <section class="panel">
+    <h2>Commands</h2>
+    <div class="controls">
+      <button id="btn-start" data-command="1">START</button>
+      <button id="btn-stop"  data-command="2">STOP</button>
+      <button id="btn-reset" data-command="3">RESET</button>
+    </div>
+  </section>
+</main>
+
+<footer id="footer">waiting for data…</footer>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  // Modbus is polled server-side; the browser refreshes at UI_MS. New chart
+  // points are only added when the sample timestamp changes.
+  const UI_MS = Math.max(250, {{ ui_refresh }} * 1000);
+  const MAX_POINTS = {{ history_size }};
+
+  const els = {
+    dot:      document.getElementById("link-dot"),
+    linkText: document.getElementById("link-text"),
+    statePill: document.getElementById("state-pill"),
+    target:   document.getElementById("target"),
+    current:  document.getElementById("current"),
+    footer:   document.getElementById("footer"),
+    toast:    document.getElementById("toast"),
+  };
+
+  const buttons = Array.from(document.querySelectorAll("[data-command]"));
+
+  const chart = new Chart(document.getElementById("chart"), {
+    type: "line",
+    data: {
+      labels: [],
+      datasets: [
+        {
+          label: "Target RPM",
+          data: [],
+          borderColor: "#58a6ff",
+          backgroundColor: "rgba(88,166,255,.12)",
+          borderWidth: 2,
+          borderDash: [6, 4],
+          pointRadius: 0,
+          tension: 0.25,
+          fill: false,
+        },
+        {
+          label: "Current RPM",
+          data: [],
+          borderColor: "#3fb950",
+          backgroundColor: "rgba(63,185,80,.12)",
+          borderWidth: 2,
+          pointRadius: 0,
+          tension: 0.25,
+          fill: true,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      interaction: { mode: "index", intersect: false },
+      plugins: {
+        legend: { labels: { color: "#8b949e", boxWidth: 14, usePointStyle: true } },
+        tooltip: {
+          backgroundColor: "#1c2128",
+          borderColor: "#30363d",
+          borderWidth: 1,
+          titleColor: "#e6edf3",
+          bodyColor: "#e6edf3",
+        },
+      },
+      scales: {
+        x: {
+          ticks: { color: "#8b949e", maxTicksLimit: 8, autoSkip: true },
+          grid: { color: "rgba(48,54,61,.5)" },
+        },
+        y: {
+          beginAtZero: true,
+          suggestedMax: 1400,
+          ticks: { color: "#8b949e" },
+          grid: { color: "rgba(48,54,61,.5)" },
+          title: { display: true, text: "RPM", color: "#8b949e" },
+        },
+      },
+    },
+  });
+
+  let toastTimer = null;
+
+  function toast(message, kind) {
+    els.toast.textContent = message;
+    els.toast.className = "toast show " + (kind || "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      els.toast.className = "toast " + (kind || "");
+    }, 3200);
+  }
+
+  function setLink(online, text) {
+    els.dot.className = "dot " + (online ? "online" : "offline");
+    els.linkText.textContent = text;
+  }
+
+  function setState(state, name) {
+    const label = name || "UNKNOWN";
+    els.statePill.textContent = label;
+    els.statePill.className = "state-pill state-" + label;
+  }
+
+  function pushPoint(sample) {
+    const time = new Date(sample.timestamp * 1000);
+    const label = time.toLocaleTimeString([], {
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+    });
+
+    chart.data.labels.push(label);
+    chart.data.datasets[0].data.push(sample.target_rpm);
+    chart.data.datasets[1].data.push(sample.current_rpm);
+
+    while (chart.data.labels.length > MAX_POINTS) {
+      chart.data.labels.shift();
+      chart.data.datasets[0].data.shift();
+      chart.data.datasets[1].data.shift();
+    }
+    chart.update("none");
+  }
+
+  let lastTimestamp = null;
+
+  function render(payload) {
+    if (!payload.connected || !payload.latest) {
+      setLink(false, payload.error ? "offline" : "waiting…");
+      if (payload.error) els.footer.textContent = payload.error;
+      return;
+    }
+
+    const s = payload.latest;
+    setLink(true, "online · " + payload.polls + " polls");
+    setState(s.state, s.state_name);
+    els.target.textContent = s.target_rpm;
+    els.current.textContent = s.current_rpm;
+    els.footer.textContent =
+      "last update " + new Date(s.timestamp * 1000).toLocaleTimeString() +
+      " · samples " + payload.history.length + "/" + MAX_POINTS;
+
+    // Only add a point for a genuinely new sample, so a faster UI refresh
+    // does not duplicate the same reading on the chart.
+    if (s.timestamp !== lastTimestamp) {
+      lastTimestamp = s.timestamp;
+      pushPoint(s);
+    }
+  }
+
+  async function refresh() {
+    try {
+      const response = await fetch("/api/data", { cache: "no-store" });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      render(await response.json());
+    } catch (err) {
+      setLink(false, "dashboard unreachable");
+      els.footer.textContent = String(err);
+    }
+  }
+
+  async function sendCommand(command, button) {
+    buttons.forEach(function (b) { b.disabled = true; });
+    try {
+      const response = await fetch("/api/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command: command }),
+      });
+      const body = await response.json().catch(function () { return {}; });
+
+      if (response.ok && body.ok) {
+        toast("Command " + command + " accepted", "ok");
+        await refresh();
+      } else {
+        toast(body.error || ("command failed (HTTP " + response.status + ")"), "error");
+      }
+    } catch (err) {
+      toast("Command failed: " + err, "error");
+    } finally {
+      buttons.forEach(function (b) { b.disabled = false; });
+    }
+  }
+
+  buttons.forEach(function (button) {
+    button.addEventListener("click", function () {
+      sendCommand(Number(button.dataset.command), button);
+    });
+  });
+
+  refresh();
+  setInterval(refresh, UI_MS);
+})();
+</script>
+</body>
+</html>

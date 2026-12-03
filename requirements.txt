@@ -1,0 +1,13 @@
+# Host-side Python dependencies for this project.
+#
+# This aggregates everything needed on the host machine:
+#   * the Flask HMI dashboard (host/)
+#   * the Modbus test/smoke scripts (scripts/)
+#
+# The Zephyr firmware itself is built with west inside WSL and has its own
+# dependencies (see west.yml and the Zephyr documentation).
+#
+# Install:
+#     python -m pip install -r requirements.txt
+
+-r host/requirements.txt
