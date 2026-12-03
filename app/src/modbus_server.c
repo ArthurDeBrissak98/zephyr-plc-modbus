@@ -8,6 +8,7 @@
  */
 
 #include "modbus_server.h"
+#include "devices.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -22,26 +23,12 @@
 
 LOG_MODULE_REGISTER(modbus_server, LOG_LEVEL_INF);
 
-/* Holding-register map exposed to Modbus clients.
- *
- *   0 -> setpoint RPM (read/write)
- *   1 -> current RPM  (read only)
- *   2 -> FSM state    (read only)
- *   5 -> command register (write only: 1 = start, 2 = stop, 3 = reset)
+/* Holding registers are served from the device table in devices.c; see
+ * app/include/devices.h for the per-device register layout.
  */
-#define REG_SETPOINT_RPM   0
-#define REG_CURRENT_RPM    1
-#define REG_STATE          2
-#define REG_COMMAND        5
-
-#define CMD_START          1
-#define CMD_STOP           2
-#define CMD_RESET          3
 
 /* Modbus RAW interfaces are named "RAW_0", "RAW_1", ... by the subsystem. */
 #define MODBUS_IFACE_NAME  "RAW_0"
-
-static struct plc_state_t *plc_ptr;
 
 /* Response handed over from the Modbus workqueue to the TCP thread. */
 static struct modbus_adu tx_adu;
@@ -56,59 +43,12 @@ K_SEM_DEFINE(server_started, 0, 1);
 
 static int holding_reg_rd(uint16_t addr, uint16_t *reg)
 {
-	if (plc_ptr == NULL) {
-		return -ENODEV;
-	}
-
-	switch (addr) {
-	case REG_SETPOINT_RPM:
-		*reg = (uint16_t)plc_ptr->setpoint_rpm;
-		break;
-	case REG_CURRENT_RPM:
-		*reg = (uint16_t)plc_ptr->current_rpm;
-		break;
-	case REG_STATE:
-		*reg = (uint16_t)plc_ptr->state;
-		break;
-	default:
-		return -ENOTSUP;
-	}
-
-	return 0;
+	return devices_read_reg(addr, reg);
 }
 
 static int holding_reg_wr(uint16_t addr, uint16_t reg)
 {
-	if (plc_ptr == NULL) {
-		return -ENODEV;
-	}
-
-	switch (addr) {
-	case REG_SETPOINT_RPM:
-		plc_ptr->setpoint_rpm = (float)reg;
-		break;
-	case REG_COMMAND:
-		switch (reg) {
-		case CMD_START:
-			plc_cmd_start(plc_ptr);
-			break;
-		case CMD_STOP:
-			plc_cmd_stop(plc_ptr);
-			break;
-		case CMD_RESET:
-			plc_cmd_reset(plc_ptr);
-			break;
-		default:
-			return -ENOTSUP;
-		}
-		break;
-	default:
-		return -ENOTSUP;
-	}
-
-	LOG_INF("Holding register write: addr=%u value=%u", addr, reg);
-
-	return 0;
+	return devices_write_reg(addr, reg);
 }
 
 static struct modbus_user_callbacks mbs_cbs = {
@@ -151,12 +91,10 @@ static const struct modbus_iface_param server_param = {
 	},
 };
 
-int modbus_server_init(struct plc_state_t *state)
+int modbus_server_init(void)
 {
 	int iface;
 	int err;
-
-	plc_ptr = state;
 
 	iface = modbus_iface_get_by_name(MODBUS_IFACE_NAME);
 	if (iface < 0) {

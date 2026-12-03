@@ -1,55 +1,50 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
-#include "plc.h"
+#include "devices.h"
 #include "modbus_server.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
-static struct plc_state_t plc_state;
+/* How often the device simulation is stepped and the status line is logged. */
+#define PROCESS_INTERVAL_MS 100
+#define LOG_INTERVAL_MS     10000
 
 int main(void)
 {
 	int64_t next_log_time;
-	int log_count = 0;
 
 	LOG_INF("PLC boot");
 
-	plc_init(&plc_state);
+	devices_init();
 
-	if (modbus_server_init(&plc_state) != 0) {
+	if (modbus_server_init() != 0) {
 		LOG_ERR("Modbus server initialization failed");
 	}
 
-	k_msleep(2000);
-	plc_cmd_start(&plc_state);
-
-	next_log_time = k_uptime_get() + 10000;
+	/*
+	 * No automatic commands: the PLC stays in IDLE and only moves when a
+	 * Modbus client writes to a command register. This keeps the simulator
+	 * a clean target for the dashboard and for smoke tests.
+	 */
+	next_log_time = k_uptime_get() + LOG_INTERVAL_MS;
 
 	while (1) {
-		plc_process(&plc_state);
+		devices_process();
 
 		if (k_uptime_get() >= next_log_time) {
-			LOG_INF("State: %d | Target: %d RPM | Current: %d RPM",
-				plc_state.state,
-				(int)plc_state.setpoint_rpm,
-				(int)plc_state.current_rpm);
+			for (size_t i = 0; i < devices_count(); i++) {
+				const struct app_device *dev = devices_get(i);
 
-			next_log_time = k_uptime_get() + 10000;
-			log_count++;
-
-			if (log_count == 3) {
-				LOG_WRN(">>> Operator changes target to 1300 RPM <<<");
-				plc_state.setpoint_rpm = 1300.0f;
-			} else if (log_count == 6) {
-				LOG_INF(">>> Resetting fault and starting again <<<");
-				plc_cmd_reset(&plc_state);
-				plc_cmd_start(&plc_state);
-				log_count = 0;
+				LOG_INF("%s: state %d | target %d | current %d",
+					dev->name, dev->state,
+					(int)dev->target, (int)dev->current);
 			}
+
+			next_log_time = k_uptime_get() + LOG_INTERVAL_MS;
 		}
 
-		k_msleep(500);
+		k_msleep(PROCESS_INTERVAL_MS);
 	}
 
 	return 0;
