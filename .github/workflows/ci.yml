@@ -84,6 +84,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          WORKSPACE="$PWD"
+
           # The dashboard must load the shipped device config without errors.
           cd "$APP_REPO"
           python3 - <<'PY'
@@ -102,9 +104,10 @@ jobs:
 
           print("config OK:", [d.name for d in devices])
           PY
+          cd "$WORKSPACE"
 
-          # Boot the dashboard and exercise the HTTP API end to end.
-          "./$APP_REPO/app/build/zephyr/zephyr.exe" > plc_dash.log 2>&1 &
+          # Boot the simulator and the dashboard, then exercise the HTTP API.
+          "$APP_REPO/app/build/zephyr/zephyr.exe" > plc_dash.log 2>&1 &
           PLC_PID=$!
           python3 "$APP_REPO/host/dashboard.py" --port 8123 > dash.log 2>&1 &
           DASH_PID=$!
