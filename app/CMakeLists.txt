@@ -6,6 +6,6 @@ target_include_directories(app PRIVATE include)
 
 target_sources(app PRIVATE 
     src/main.c 
-    src/plc.c
+    src/devices.c
     src/modbus_server.c
 )

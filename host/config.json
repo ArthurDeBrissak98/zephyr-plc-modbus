@@ -1,0 +1,7 @@
+{
+  "_comment": "Device list for the HMI dashboard. Keep ids and reg_base in sync with the device table in app/src/devices.c. Each device occupies 3 read registers (target, current, state) starting at reg_base, plus a command register at reg_base + 5.",
+  "devices": [
+    {"id": 0, "name": "Pump-1", "type": "pump", "reg_base": 0},
+    {"id": 1, "name": "Valve-1", "type": "valve", "reg_base": 10}
+  ]
+}

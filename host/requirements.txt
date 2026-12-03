@@ -1,0 +1,7 @@
+# Python dependencies for the Flask HMI dashboard (host/).
+#
+# Install:
+#     python -m pip install -r host/requirements.txt
+
+Flask>=3.1,<4
+pymodbus>=3.16,<4

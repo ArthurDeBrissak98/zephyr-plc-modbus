@@ -75,3 +75,107 @@ jobs:
           echo "----- simulator log -----"
           cat plc.log
           exit $RC
+
+      - name: Install dashboard dependencies
+        run: |
+          python3 -m pip install --quiet -r "$APP_REPO/host/requirements.txt"
+
+      - name: Validate dashboard config and API
+        run: |
+          set -euo pipefail
+
+          WORKSPACE="$PWD"
+
+          # The dashboard must load the shipped device config without errors.
+          cd "$APP_REPO"
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "host")
+          import dashboard
+
+          devices = dashboard.load_devices(dashboard.CONFIG_PATH)
+          assert len(devices) >= 2, "expected at least two devices"
+          names = [d.name for d in devices]
+          assert names == ["Pump-1", "Valve-1"], names
+
+          # Command register for a device must be reg_base + 5.
+          for d in devices:
+              assert d.command_reg == d.reg_base + 5, d
+
+          print("config OK:", [d.name for d in devices])
+          PY
+          cd "$WORKSPACE"
+
+          # Boot the simulator and the dashboard, then exercise the HTTP API.
+          "$APP_REPO/app/build/zephyr/zephyr.exe" > plc_dash.log 2>&1 &
+          PLC_PID=$!
+          python3 "$APP_REPO/host/dashboard.py" --port 8123 > dash.log 2>&1 &
+          DASH_PID=$!
+
+          cleanup() {
+            kill "$DASH_PID" "$PLC_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          # Wait for the poller to fill at least one round of data.
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8123/api/data > /dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          python3 - <<'PY'
+          import json
+          import time
+          import urllib.request
+
+          BASE = "http://127.0.0.1:8123"
+
+          def get(path):
+              with urllib.request.urlopen(BASE + path, timeout=10) as r:
+                  return json.load(r)
+
+          def post(path, payload):
+              data = json.dumps(payload).encode()
+              req = urllib.request.Request(
+                  BASE + path, data=data,
+                  headers={"Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=10) as r:
+                  return json.load(r)
+
+          deadline = time.time() + 30
+          while time.time() < deadline:
+              payload = get("/api/data")
+              if payload["devices"] and payload["connected"]:
+                  break
+              time.sleep(1)
+          else:
+              raise SystemExit("dashboard never received Modbus data")
+
+          ids = {d["id"] for d in payload["devices"]}
+          assert ids == {0, 1}, ids
+
+          # Each device must have its own history bucket.
+          for device_id in ids:
+              assert str(device_id) in payload["history"], device_id
+
+          # Commands are addressed per device.
+          result = post("/api/command", {"device_id": 1, "command": 1})
+          assert result["ok"] and result["device_id"] == 1, result
+
+          # Unknown device and bad command must be rejected.
+          for body, expected in (({"device_id": 99, "command": 1}, 404),
+                                 ({"device_id": 0, "command": 42}, 400)):
+              try:
+                  post("/api/command", body)
+              except urllib.error.HTTPError as exc:
+                  assert exc.code == expected, (exc.code, expected)
+              else:
+                  raise SystemExit(f"expected HTTP {expected} for {body}")
+
+          print("dashboard API OK")
+          PY
+
+          echo "----- dashboard log -----"
+          cat dash.log
