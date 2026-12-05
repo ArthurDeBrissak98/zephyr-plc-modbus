@@ -74,6 +74,25 @@ jobs:
           python3 "$APP_REPO/scripts/check_register_map.py"
           bash "$APP_REPO/scripts/check_register_map_selftest.sh"
 
+      - name: No personal absolute paths in scripts
+        run: |
+          # The check scripts must work on any machine: resolving paths from
+          # their own location and taking Python from PATH. A committed
+          # developer-specific path works only for its author and breaks CI,
+          # which is exactly how the first version of these scripts failed.
+          #
+          # The patterns are built from a prefix so this step does not match
+          # its own source, and the scan is limited to real script files.
+          prefix='/mnt/c/''Users/'
+          win='C:\\''Users\\'
+          if grep -rn --include='*.sh' --include='*.py' \
+                 -e "$prefix" -e "$win" \
+                 "$APP_REPO/scripts" "$APP_REPO/host"; then
+            echo "::error::a developer-specific absolute path is hardcoded above"
+            exit 1
+          fi
+          echo "no developer-specific absolute paths found"
+
       - name: Smoke test Modbus TCP server
         run: |
           "./$APP_REPO/app/build/zephyr/zephyr.exe" > plc.log 2>&1 &

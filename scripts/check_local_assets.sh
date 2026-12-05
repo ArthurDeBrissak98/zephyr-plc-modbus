@@ -2,9 +2,12 @@
 # Verify the dashboard serves the vendored Chart.js locally (no CDN), and that
 # the page no longer references any external origin.
 set -u
-REPO=/mnt/c/Users/arthu/Desktop/zephyr-plc-modbus
-cd "$REPO" || exit 1
-PY="$HOME/zephyrproject/.venv/bin/python3"
+
+# Resolves REPO and PY from this file's location and PATH (see the helper);
+# hardcoding either one breaks on any machine but the author's.
+# shellcheck source=scripts/_common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
+
 FAILED=0
 
 echo "=== vendored asset present? ==="

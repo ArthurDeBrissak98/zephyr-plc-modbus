@@ -6,9 +6,8 @@
 # recorded and the run continues, so a single problem does not hide the rest.
 set -u
 
-REPO=/mnt/c/Users/arthu/Desktop/zephyr-plc-modbus
-cd "$REPO" || exit 1
-PY="$HOME/zephyrproject/.venv/bin/python3"
+# shellcheck source=scripts/_common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 
 declare -a NAMES=()
 declare -a RESULTS=()

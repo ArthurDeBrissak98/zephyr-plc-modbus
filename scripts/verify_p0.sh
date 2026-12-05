@@ -3,8 +3,9 @@
 # + P0-2 (broadcast/foreign unit id must not produce a reply).
 set -u
 
-cd /mnt/c/Users/arthu/Desktop/zephyr-plc-modbus || exit 1
-PY="$HOME/zephyrproject/.venv/bin/python3"
+# shellcheck source=scripts/_common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
+
 BIN=./app/build/zephyr/zephyr.exe
 FAILED=0
 

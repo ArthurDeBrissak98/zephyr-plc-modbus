@@ -6,9 +6,9 @@
 # Every mutation is reverted immediately.
 set -u
 
-REPO=/mnt/c/Users/arthu/Desktop/zephyr-plc-modbus
-cd "$REPO" || exit 1
-PY="$HOME/zephyrproject/.venv/bin/python3"
+# shellcheck source=scripts/_common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
+
 FAILED=0
 
 mutate_and_expect_failure() {
