@@ -23,6 +23,8 @@ Every option below is available both as a command-line flag (see
     POLL_INTERVAL     Modbus poll period, sec   (default 0.5)
     UI_REFRESH        Browser refresh, sec      (default 1.0)
     HISTORY_SIZE      Samples kept for the plot (default 100)
+    MODBUS_TIMEOUT    Connect/response timeout  (default 0.5)
+    COMMAND_TIMEOUT   Max wait for /api/command (default 2.0)
 """
 
 from __future__ import annotations
@@ -49,6 +51,14 @@ except ImportError:  # pragma: no cover
         "    python -m pip install -r host/requirements.txt"
     )
 
+# Authentication, sessions and CSRF for the control path. Imported from the
+# sibling module so it stays independently testable.
+from dashboard_security import (  # noqa: E402
+    SecurityConfig,
+    config_from_env,
+    install as install_security,
+)
+
 # --------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------
@@ -68,6 +78,20 @@ POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "0.5"))
 UI_REFRESH = float(os.environ.get("UI_REFRESH", "1.0"))
 HISTORY_SIZE = int(os.environ.get("HISTORY_SIZE", "100"))
 
+# A stalled device must not be able to freeze the dashboard. pymodbus defaults
+# to timeout=3 with retries=3, i.e. up to four 3s attempts per transaction --
+# ~12s while the link lock is held, which /api/command would have to sit out.
+# A healthy server on a LAN answers in single-digit milliseconds, so a short
+# timeout with no retries is plenty; the poller retries by simply polling
+# again, and a command is retried by the user.
+MODBUS_TIMEOUT = float(os.environ.get("MODBUS_TIMEOUT", "0.5"))
+MODBUS_RETRIES = int(os.environ.get("MODBUS_RETRIES", "0"))
+
+# Upper bound on how long an HTTP command handler waits for the link. The
+# poller may be mid-transaction when a command arrives; past this we answer
+# 503 instead of holding the request open for a whole poll round.
+COMMAND_TIMEOUT = float(os.environ.get("COMMAND_TIMEOUT", "2.0"))
+
 # Per-device register layout, relative to the device's reg_base.
 # Mirrors app/include/devices.h.
 REG_TARGET = 0
@@ -83,6 +107,14 @@ VALID_COMMANDS = (CMD_START, CMD_STOP, CMD_RESET)
 COMMAND_NAMES = {CMD_START: "START", CMD_STOP: "STOP", CMD_RESET: "RESET"}
 
 STATE_NAMES = {0: "IDLE", 1: "RUN", 2: "FAULT"}
+
+# Overall dashboard health, reported by /api/data and /api/health.
+#   ok       - every configured device answered the last poll
+#   degraded - the link is up but at least one device failed
+#   offline  - nothing answered (no round completed yet, or the link is down)
+STATUS_OK = "ok"
+STATUS_DEGRADED = "degraded"
+STATUS_OFFLINE = "offline"
 
 # Engineering unit per device type, used for display only.
 UNIT_BY_TYPE = {"pump": "rpm", "valve": "%"}
@@ -207,14 +239,26 @@ def load_devices(path: Path) -> list[Device]:
 # Modbus access
 # --------------------------------------------------------------------------
 
+class ModbusLinkBusy(RuntimeError):
+    """The link was busy for longer than the caller was willing to wait."""
+
+
 class ModbusLink:
     """Thread-safe wrapper around the pymodbus TCP client.
 
-    Two things shape this class:
+    Three things shape this class:
 
     * pymodbus clients are not safe to use from several threads at once, and
       both the polling thread and the HTTP request handlers talk to the
       server, so every transaction is serialized with a lock.
+
+    * The lock is held across real network I/O, so the client is configured
+      with a short timeout and no retries. With pymodbus' defaults
+      (timeout=3, retries=3) a single unresponsive device costs four 3s
+      attempts -- ~12s of held lock, which every HTTP command handler behind
+      it would have to wait out. `read_device`/`write_command` therefore
+      take the lock with a deadline (`COMMAND_TIMEOUT`) and raise
+      `ModbusLinkBusy` rather than queue up behind a stalled poll.
 
     * The Zephyr server accepts and serves one TCP connection at a time
       (its accept loop handles a client until it disconnects). Holding a
@@ -224,12 +268,19 @@ class ModbusLink:
       so the server is free between polls.
     """
 
-    def __init__(self, host: str, port: int, unit_id: int) -> None:
+    def __init__(self, host: str, port: int, unit_id: int,
+                 timeout: float = MODBUS_TIMEOUT,
+                 retries: int = MODBUS_RETRIES,
+                 lock_timeout: float = COMMAND_TIMEOUT) -> None:
         self._host = host
         self._port = port
         self._unit_id = unit_id
+        self._timeout = timeout
+        self._lock_timeout = lock_timeout
         self._lock = threading.Lock()
-        self._client = ModbusTcpClient(host, port=port)
+        self._client = ModbusTcpClient(
+            host, port=port, timeout=timeout, retries=retries
+        )
         self._device_kwarg = self._detect_device_kwarg()
 
     @property
@@ -239,6 +290,21 @@ class ModbusLink:
     @property
     def port(self) -> int:
         return self._port
+
+    @property
+    def timeout(self) -> float:
+        return self._timeout
+
+    @property
+    def lock_timeout(self) -> float:
+        return self._lock_timeout
+
+    def _acquire(self) -> None:
+        """Take the link lock, giving up instead of queueing indefinitely."""
+        if not self._lock.acquire(timeout=self._lock_timeout):
+            raise ModbusLinkBusy(
+                f"Modbus link busy for more than {self._lock_timeout:g}s"
+            )
 
     def _detect_device_kwarg(self) -> str | None:
         """pymodbus renamed the unit-id argument over time; detect it once."""
@@ -277,7 +343,8 @@ class ModbusLink:
 
     def read_device(self, device: Device) -> dict:
         """Read target, current and state of one device in one transaction."""
-        with self._lock:
+        self._acquire()
+        try:
             self._connect()
             try:
                 response = self._client.read_holding_registers(
@@ -302,6 +369,8 @@ class ModbusLink:
                 }
             finally:
                 self._disconnect()
+        finally:
+            self._lock.release()
 
     def read_devices(self, devices: list[Device]) -> list[dict]:
         """Read every device, tolerating a per-device failure.
@@ -329,7 +398,8 @@ class ModbusLink:
 
     def write_command(self, device: Device, command: int) -> None:
         """Write a command code to a device's command register."""
-        with self._lock:
+        self._acquire()
+        try:
             self._connect()
             try:
                 response = self._client.write_register(
@@ -341,6 +411,8 @@ class ModbusLink:
                     )
             finally:
                 self._disconnect()
+        finally:
+            self._lock.release()
 
     def close(self) -> None:
         with self._lock:
@@ -366,6 +438,7 @@ class DashboardState:
         self._latest: list[dict] = []
         self._connected = False
         self._error: str | None = None
+        self._status = STATUS_OFFLINE
         self._polls = 0
 
     def record(self, readings: list[dict]) -> None:
@@ -381,24 +454,45 @@ class DashboardState:
                     "state": reading["state"],
                 })
 
-            # The link counts as up when at least one device answered.
-            self._connected = any(r["error"] is None for r in readings)
-            self._error = next(
-                (r["error"] for r in readings if r["error"]), None
-            )
+            # Presence, not truthiness: an error with an empty message still
+            # means the device failed, and the UI treats it the same way.
+            failures = [r for r in readings if r["error"] is not None]
+            answered = len(readings) - len(failures)
+
+            # A round where some devices answered is degraded, not healthy:
+            # reporting it as plain "up" would hide a dead device behind the
+            # one device that still replies.
+            if not readings or not answered:
+                self._status = STATUS_OFFLINE
+            elif failures:
+                self._status = STATUS_DEGRADED
+            else:
+                self._status = STATUS_OK
+
+            self._connected = answered > 0
+            self._error = failures[0]["error"] if failures else None
             self._polls += 1
 
     def record_failure(self, message: str) -> None:
         with self._lock:
             self._connected = False
+            self._status = STATUS_OFFLINE
             self._error = message
 
     def snapshot(self) -> dict:
         with self._lock:
+            failed = [r for r in self._latest if r["error"] is not None]
             return {
+                "status": self._status,
                 "connected": self._connected,
                 "error": self._error,
                 "polls": self._polls,
+                "devices_ok": len(self._latest) - len(failed),
+                "devices_failed": len(failed),
+                "failures": [
+                    {"id": r["id"], "name": r["name"], "error": r["error"]}
+                    for r in failed
+                ],
                 "devices": [dict(reading) for reading in self._latest],
                 "history": {
                     str(device_id): list(samples)
@@ -476,7 +570,26 @@ def api_data():
     payload = state.snapshot()
     payload["modbus"] = {"host": link.host, "port": link.port}
     payload["config"] = _device_catalog()
+    payload["session"] = _session_info()
     return jsonify(payload)
+
+
+def _session_info() -> dict:
+    """How this request was authenticated, plus its CSRF token.
+
+    The browser UI needs the CSRF token to send state-changing requests over
+    its cookie session. Bearer-token and credential-less loopback clients have
+    no session, so the token is None for them and no CSRF header is required.
+    """
+    manager = app.extensions.get("plc_security")
+    if manager is None:
+        return {"identity": None, "csrf_token": None}
+
+    session = manager.current_session()
+    return {
+        "identity": manager.current_identity(),
+        "csrf_token": manager.csrf_for_session(session) if session else None,
+    }
 
 
 @app.route("/api/command", methods=["POST"])
@@ -511,6 +624,12 @@ def api_command():
 
     try:
         link.write_command(device, raw_command)
+    except ModbusLinkBusy as exc:
+        # The poller is mid-transaction with a slow or dead server. Failing
+        # fast beats holding the request open behind it.
+        log.warning("Command %s to %s rejected: %s",
+                    raw_command, device.name, exc)
+        return jsonify({"ok": False, "error": str(exc)}), 503
     except Exception as exc:  # noqa: BLE001
         log.warning("Command %s to %s failed: %s",
                     raw_command, device.name, exc)
@@ -530,12 +649,20 @@ def api_command():
 @app.route("/api/health")
 def api_health():
     snapshot = state.snapshot()
+    status = snapshot["status"]
+    # Degraded means at least one device is unreachable, so the dashboard is
+    # not healthy even though the Modbus link itself still answers. Returning
+    # 200 here would let a monitor treat a half-dead plant as fine.
     return jsonify({
-        "status": "ok",
+        "status": status,
         "modbus_connected": snapshot["connected"],
         "polls": snapshot["polls"],
         "devices": len(_devices),
-    }), (200 if snapshot["connected"] else 503)
+        "devices_ok": snapshot["devices_ok"],
+        "devices_failed": snapshot["devices_failed"],
+        "failures": snapshot["failures"],
+        "error": snapshot["error"],
+    }), (200 if status == STATUS_OK else 503)
 
 
 def _shutdown() -> None:
@@ -569,6 +696,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Browser refresh period, seconds")
     parser.add_argument("--history-size", type=int, default=HISTORY_SIZE,
                         help="Number of samples kept per device")
+    parser.add_argument("--modbus-timeout", type=float, default=MODBUS_TIMEOUT,
+                        help="Modbus connect/response timeout, seconds")
+    parser.add_argument("--modbus-retries", type=int, default=MODBUS_RETRIES,
+                        help="Modbus retries per transaction (0 = none)")
+    parser.add_argument("--command-timeout", type=float,
+                        default=COMMAND_TIMEOUT,
+                        help="Max seconds /api/command waits for the link")
+
+    # Control-path authentication. Defaults come from the DASHBOARD_* env vars
+    # resolved by dashboard_security.config_from_env().
+    security_env = config_from_env(os.environ)
+    parser.add_argument("--auth-token", default=security_env["token"],
+                        help="Bearer token required for the control path "
+                             "(env DASHBOARD_AUTH_TOKEN)")
+    parser.add_argument("--session-ttl", type=float,
+                        default=security_env["session_ttl"],
+                        help="Browser session lifetime, seconds "
+                             "(env DASHBOARD_SESSION_TTL)")
+    parser.add_argument("--cookie-secure",
+                        choices=("auto", "always", "never"),
+                        default=security_env["cookie_secure"],
+                        help="Secure flag on the session cookie "
+                             "(env DASHBOARD_COOKIE_SECURE)")
+    parser.add_argument("--trust-proxy", action="store_true",
+                        default=security_env["trust_proxy"],
+                        help="Trust X-Forwarded-For/-Proto from a reverse "
+                             "proxy (env DASHBOARD_TRUST_PROXY)")
+    parser.add_argument("--insecure", action="store_true",
+                        default=security_env["insecure"],
+                        help="Serve the control path with no authentication "
+                             "even on a non-loopback bind (UNSAFE)")
     return parser.parse_args(argv)
 
 
@@ -582,15 +740,38 @@ def main(argv: list[str] | None = None) -> None:
     _devices = load_devices(args.config)
     _devices_by_id = {device.id: device for device in _devices}
 
-    link = ModbusLink(args.modbus_host, args.modbus_port, args.unit_id)
+    link = ModbusLink(
+        args.modbus_host,
+        args.modbus_port,
+        args.unit_id,
+        timeout=args.modbus_timeout,
+        retries=args.modbus_retries,
+        lock_timeout=args.command_timeout,
+    )
     state = DashboardState(_devices, args.history_size)
     app.config["UI_REFRESH"] = args.ui_refresh
     app.config["HISTORY_SIZE"] = args.history_size
+
+    # Refuse to expose the control path before anything is served: a
+    # non-loopback bind without a token would let anyone who can reach the
+    # port start and stop the PLC. SecurityConfig.validate() raises
+    # SecurityConfigError (a SystemExit) here unless --insecure was given.
+    security_config = SecurityConfig(
+        bind_host=args.host,
+        token=args.auth_token,
+        session_ttl=args.session_ttl,
+        cookie_secure=args.cookie_secure,
+        trust_proxy=args.trust_proxy,
+        insecure=args.insecure,
+    )
+    install_security(app, security_config)
 
     log.info("Loaded %d device(s) from %s", len(_devices), args.config)
     for device in _devices:
         log.info("  id=%d %-10s type=%-6s base=%d",
                  device.id, device.name, device.type, device.reg_base)
+    log.info("Modbus timeout %.2fs, retries %d, command lock wait %.2fs",
+             args.modbus_timeout, args.modbus_retries, args.command_timeout)
 
     poller = threading.Thread(
         target=poll_forever,

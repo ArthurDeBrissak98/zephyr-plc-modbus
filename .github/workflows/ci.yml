@@ -58,13 +58,35 @@ jobs:
           west build -p always -b native_sim/native/64 \
             -d "$APP_REPO/app/build" "$APP_REPO/app"
 
+      - name: Install host dependencies
+        run: |
+          # Installed once, from the pinned requirements, BEFORE any test that
+          # needs it. Previously the smoke test pulled pymodbus unpinned and
+          # the pinned file was installed later, so the smoke test and the
+          # dashboard could run against different pymodbus versions.
+          python3 -m pip install --quiet -r "$APP_REPO/host/requirements.txt"
+
+      - name: Check register map consistency
+        run: |
+          # The register layout and device list are duplicated across the
+          # firmware, the dashboard, the smoke test and the README; a silent
+          # mismatch would make the dashboard read the wrong registers.
+          python3 "$APP_REPO/scripts/check_register_map.py"
+          bash "$APP_REPO/scripts/check_register_map_selftest.sh"
+
       - name: Smoke test Modbus TCP server
         run: |
-          python3 -m pip install --quiet pymodbus
-
           "./$APP_REPO/app/build/zephyr/zephyr.exe" > plc.log 2>&1 &
           PLC_PID=$!
-          sleep 5
+
+          # Wait for the port instead of guessing: a fixed sleep is a race.
+          for _ in $(seq 1 30); do
+            if (exec 3<>/dev/tcp/127.0.0.1/1502) 2>/dev/null; then
+              exec 3<&- 3>&-
+              break
+            fi
+            sleep 1
+          done
 
           set +e
           python3 "$APP_REPO/scripts/smoke_test.py"
@@ -76,9 +98,29 @@ jobs:
           cat plc.log
           exit $RC
 
-      - name: Install dashboard dependencies
+      - name: Firmware safety-net regression tests
         run: |
-          python3 -m pip install --quiet -r "$APP_REPO/host/requirements.txt"
+          bash "$APP_REPO/scripts/verify_p0.sh"
+
+      - name: Dashboard authentication and CSRF tests
+        run: |
+          python3 "$APP_REPO/scripts/dashboard_auth_test.py"
+
+      - name: Dashboard health regression tests
+        run: |
+          python3 "$APP_REPO/scripts/test_dashboard_health.py"
+
+      - name: Dashboard timeout regression tests
+        run: |
+          python3 "$APP_REPO/scripts/test_dashboard_timeouts.py"
+
+      - name: Dashboard UI probe (degraded rendering)
+        run: |
+          node "$APP_REPO/scripts/ui_probe.js"
+
+      - name: Dashboard end-to-end partial-failure test
+        run: |
+          python3 "$APP_REPO/scripts/test_e2e_degraded.py"
 
       - name: Validate dashboard config and API
         run: |
@@ -175,7 +217,105 @@ jobs:
                   raise SystemExit(f"expected HTTP {expected} for {body}")
 
           print("dashboard API OK")
+
+          # Health must reflect reality: all devices answering -> 200.
+          import urllib.error
+
+          with urllib.request.urlopen(BASE + "/api/health", timeout=10) as r:
+              assert r.status == 200, r.status
+              health = json.load(r)
+          assert health["status"] == "ok", health
+          assert health["devices_failed"] == 0, health
+
+          # A partial failure must not be reported as healthy. Point the
+          # dashboard at a config whose second device lives on an unmapped
+          # register range, so exactly one device fails while the link stays up.
+          PY
+
+          # Restart the dashboard with a deliberately half-broken config.
+          kill "$DASH_PID" 2>/dev/null || true
+          wait "$DASH_PID" 2>/dev/null || true
+          DASH_PID=""
+
+          # Wait for port 8123 to be released before rebinding it.
+          for _ in $(seq 1 30); do
+            if ! curl -fsS http://127.0.0.1:8123/api/data > /dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          python3 - <<'PY'
+          import json
+          cfg = {
+              "_comment": "CI only: Valve-1 points at an unmapped register.",
+              "devices": [
+                  {"id": 0, "name": "Pump-1", "type": "pump", "reg_base": 0},
+                  {"id": 1, "name": "Valve-1", "type": "valve", "reg_base": 60},
+              ],
+          }
+          with open("degraded_config.json", "w") as fh:
+              json.dump(cfg, fh)
+          PY
+
+          python3 "$APP_REPO/host/dashboard.py" --port 8123 \
+            --config degraded_config.json > dash_degraded.log 2>&1 &
+          DASH_PID=$!
+
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8123/api/data > /dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          python3 - <<'PY'
+          import json
+          import time
+          import urllib.error
+          import urllib.request
+
+          BASE = "http://127.0.0.1:8123"
+
+          def get(path):
+              with urllib.request.urlopen(BASE + path, timeout=10) as r:
+                  return r.status, json.load(r)
+
+          deadline = time.time() + 30
+          while time.time() < deadline:
+              _, payload = get("/api/data")
+              if payload["devices_failed"] == 1:
+                  break
+              time.sleep(1)
+          else:
+              raise SystemExit("dashboard never reported a partial failure")
+
+          # /api/data: link up, but the round is degraded, not healthy.
+          assert payload["status"] == "degraded", payload["status"]
+          assert payload["connected"] is True, payload
+          assert payload["devices_ok"] == 1, payload
+          assert payload["devices_failed"] == 1, payload
+          assert [f["name"] for f in payload["failures"]] == ["Valve-1"], payload
+          assert payload["error"], payload
+
+          # /api/health: 503 with status "degraded" (the regression: was 200).
+          try:
+              status, health = get("/api/health")
+          except urllib.error.HTTPError as exc:
+              status, health = exc.code, json.load(exc)
+          assert status == 503, status
+          assert health["status"] == "degraded", health
+          assert health["devices_failed"] == 1, health
+
+          # The healthy device must keep serving real values.
+          pump = [d for d in payload["devices"] if d["name"] == "Pump-1"][0]
+          assert pump["error"] is None, pump
+          assert pump["target"] is not None, pump
+
+          print("dashboard degraded-health OK")
           PY
 
           echo "----- dashboard log -----"
           cat dash.log
+          echo "----- dashboard degraded-run log -----"
+          cat dash_degraded.log

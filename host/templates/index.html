@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PLC HMI — Modbus TCP</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="{{ url_for('static', filename='vendor/chart.umd.js') }}"></script>
 <style>
   :root {
     --bg:        #0d1117;
@@ -66,8 +66,9 @@
     background: var(--muted);
     flex: 0 0 auto;
   }
-  .dot.online  { background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .dot.offline { background: var(--red);   box-shadow: 0 0 8px var(--red); }
+  .dot.online   { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.degraded { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .dot.offline  { background: var(--red);   box-shadow: 0 0 8px var(--red); }
 
   main { padding: 24px; max-width: 1280px; margin: 0 auto; }
 
@@ -92,6 +93,22 @@
   .card.state-FAULT { border-left-color: var(--red); }
   .card.state-IDLE  { border-left-color: var(--muted); }
   .card.offline     { border-left-color: var(--amber); opacity: .75; }
+
+  /* Per-device failure reason, so a degraded card says what is wrong. */
+  .card-error {
+    margin-top: 12px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--amber);
+    border-radius: 4px;
+    background: var(--panel-2);
+    color: var(--amber);
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.5;
+    word-break: break-word;
+  }
+  .card-error[hidden] { display: none; }
 
   .card-head {
     display: flex;
@@ -262,6 +279,10 @@
   <section class="panel">
     <h2>Trend (last {{ history_size }} samples)</h2>
     <div class="chart-wrap"><canvas id="chart"></canvas></div>
+    <div id="chart-error" class="empty" hidden>
+      Trend chart unavailable (Chart.js did not load). Device cards and
+      controls above are unaffected.
+    </div>
   </section>
 </main>
 
@@ -297,37 +318,64 @@
   const cards = new Map();
   let configSignature = "";
 
-  const chart = new Chart(document.getElementById("chart"), {
-    type: "line",
-    data: { labels: [], datasets: [] },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      animation: false,
-      interaction: { mode: "index", intersect: false },
-      plugins: {
-        legend: { labels: { color: "#8b949e", boxWidth: 14, usePointStyle: true } },
-        tooltip: {
-          backgroundColor: "#1c2128",
-          borderColor: "#30363d",
-          borderWidth: 1,
-          titleColor: "#e6edf3",
-          bodyColor: "#e6edf3",
+  // The trend chart is a convenience; the device cards, the state pills and the
+  // START/STOP/RESET buttons are the operator's actual controls. If Chart.js
+  // fails to load the page must still be usable, so the chart is optional and
+  // every use of it goes through chartReady()/a null check.
+  let chart = null;
+  let chartError = null;
+
+  function chartReady() {
+    return chart !== null;
+  }
+
+  try {
+    chart = new Chart(document.getElementById("chart"), {
+      type: "line",
+      data: { labels: [], datasets: [] },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: false,
+        interaction: { mode: "index", intersect: false },
+        plugins: {
+          legend: { labels: { color: "#8b949e", boxWidth: 14, usePointStyle: true } },
+          tooltip: {
+            backgroundColor: "#1c2128",
+            borderColor: "#30363d",
+            borderWidth: 1,
+            titleColor: "#e6edf3",
+            bodyColor: "#e6edf3",
+          },
+        },
+        scales: {
+          x: {
+            ticks: { color: "#8b949e", maxTicksLimit: 8, autoSkip: true },
+            grid: { color: "rgba(48,54,61,.5)" },
+          },
+          y: {
+            beginAtZero: true,
+            ticks: { color: "#8b949e" },
+            grid: { color: "rgba(48,54,61,.5)" },
+          },
         },
       },
-      scales: {
-        x: {
-          ticks: { color: "#8b949e", maxTicksLimit: 8, autoSkip: true },
-          grid: { color: "rgba(48,54,61,.5)" },
-        },
-        y: {
-          beginAtZero: true,
-          ticks: { color: "#8b949e" },
-          grid: { color: "rgba(48,54,61,.5)" },
-        },
-      },
-    },
-  });
+    });
+  } catch (err) {
+    // Chart.js missing or the canvas unusable: keep the HMI functional.
+    chart = null;
+    chartError = String(err);
+    console.error("trend chart disabled:", err);
+
+    const chartErrorBox = document.getElementById("chart-error");
+    if (chartErrorBox) {
+      chartErrorBox.hidden = false;
+    }
+    const canvas = document.getElementById("chart");
+    if (canvas) {
+      canvas.hidden = true;
+    }
+  }
 
   let toastTimer = null;
 
@@ -340,9 +388,18 @@
     }, 3200);
   }
 
-  function setLink(online, text) {
-    els.dot.className = "dot " + (online ? "online" : "offline");
+  // state is "online", "degraded" or "offline".
+  function setLink(state, text) {
+    els.dot.className = "dot " + state;
     els.linkText.textContent = text;
+  }
+
+  // Per-device errors already start with the device name ("Valve-1: ..."),
+  // so only add the name when the message does not carry it itself.
+  function describeFailure(failure) {
+    const name = failure.name || ("device " + failure.id);
+    const error = String(failure.error);
+    return error.indexOf(name) === 0 ? error : name + ": " + error;
   }
 
   function colorFor(index) {
@@ -400,6 +457,10 @@
 
     card.appendChild(metrics);
 
+    const errorBox = el("div", "card-error");
+    errorBox.hidden = true;
+    card.appendChild(errorBox);
+
     const controls = el("div", "controls");
     const buttons = [];
     [[1, "START"], [2, "STOP"], [3, "RESET"]].forEach(function (pair) {
@@ -422,6 +483,7 @@
       pill: pill,
       target: targetNum,
       current: currentNum,
+      error: errorBox,
       buttons: buttons,
     };
   }
@@ -444,6 +506,8 @@
 
   // Chart shows a target (dashed) and current (solid) line per device.
   function rebuildChartDatasets(devices) {
+    if (!chartReady()) return;
+
     chart.data.datasets = [];
     devices.forEach(function (device) {
       const entry = cards.get(device.id);
@@ -485,10 +549,16 @@
       ? "—" : reading.target;
     entry.current.textContent = (reading.current === null || reading.current === undefined)
       ? "—" : reading.current;
+
+    // Show why this device is down instead of only blanking its values.
+    entry.error.hidden = !offline;
+    entry.error.textContent = offline ? String(reading.error) : "";
   }
 
   // history: { "0": [ {timestamp,target,current,state}, ... ], ... }
   function renderChart(devices, history) {
+    if (!chartReady()) return;
+
     // All devices are sampled in the same poll round, so the timestamps of
     // the first device with data define the shared x axis.
     const first = devices.find(function (d) {
@@ -521,6 +591,12 @@
   function render(payload) {
     const devices = payload.config || [];
 
+    // Refresh the CSRF token each round: it is stable per session, but a
+    // re-authentication (new session) hands out a new one.
+    if (payload.session && payload.session.csrf_token) {
+      csrfToken = payload.session.csrf_token;
+    }
+
     // Rebuild the DOM only when the device list actually changed, so button
     // clicks and focus are not lost on every refresh.
     const signature = JSON.stringify(devices);
@@ -530,17 +606,39 @@
       lastTimestamp = null;
     }
 
-    if (!payload.connected) {
-      setLink(false, payload.error ? "offline" : "waiting…");
-      if (payload.error) els.footer.textContent = payload.error;
-    } else {
-      setLink(true, "online · " + payload.polls + " polls · " +
+    // The server reports one of three states: "ok" (every device answered),
+    // "degraded" (link up, but at least one device failed) and "offline"
+    // (nothing answered). A partial failure must never look like "online".
+    const readings = payload.devices || [];
+    const failures = payload.failures || readings.filter(function (r) {
+      return r.error !== null && r.error !== undefined;
+    });
+    const failed = payload.devices_failed !== undefined
+      ? payload.devices_failed : failures.length;
+    const answered = payload.devices_ok !== undefined
+      ? payload.devices_ok : (readings.length - failed);
+    const status = payload.status ||
+      (payload.connected ? (failed ? "degraded" : "ok") : "offline");
+
+    if (status === "ok") {
+      setLink("online", "online · " + payload.polls + " polls · " +
         devices.length + " device" + (devices.length === 1 ? "" : "s"));
       els.footer.textContent = "last update " +
         new Date().toLocaleTimeString();
+    } else if (status === "degraded") {
+      setLink("degraded", "degraded · " + failed + " of " +
+        (answered + failed) + " device" +
+        ((answered + failed) === 1 ? "" : "s") + " not answering");
+      els.footer.textContent = failures.length
+        ? failures.map(describeFailure).join(" · ")
+        : (payload.error || "some devices are not answering");
+    } else {
+      setLink("offline", payload.error ? "offline" : "waiting…");
+      els.footer.textContent = payload.error ||
+        "waiting for the first poll…";
     }
 
-    (payload.devices || []).forEach(function (reading) {
+    readings.forEach(function (reading) {
       const entry = cards.get(reading.id);
       if (entry) renderCard(entry, reading);
     });
@@ -565,17 +663,26 @@
       if (!response.ok) throw new Error("HTTP " + response.status);
       render(await response.json());
     } catch (err) {
-      setLink(false, "dashboard unreachable");
+      setLink("offline", "dashboard unreachable");
       els.footer.textContent = String(err);
     }
   }
 
+  // CSRF token for the current cookie session, handed out by /api/data.
+  // Bearer-token and credential-less loopback clients get null and need none.
+  let csrfToken = null;
+
   async function sendCommand(deviceId, command, buttons) {
     buttons.forEach(function (b) { b.disabled = true; });
     try {
+      const headers = { "Content-Type": "application/json" };
+      if (csrfToken) {
+        headers["X-CSRF-Token"] = csrfToken;
+      }
+
       const response = await fetch("/api/command", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: headers,
         body: JSON.stringify({ device_id: deviceId, command: command }),
       });
       const body = await response.json().catch(function () { return {}; });
@@ -583,6 +690,10 @@
       if (response.ok && body.ok) {
         toast(body.device_name + ": " + body.command_name + " accepted", "ok");
         await refresh();
+      } else if (response.status === 401) {
+        // The session expired: send the operator back to the sign-in page.
+        toast("Session expired — reloading to sign in", "error");
+        setTimeout(function () { window.location.reload(); }, 1500);
       } else {
         toast(body.error || ("command failed (HTTP " + response.status + ")"), "error");
       }

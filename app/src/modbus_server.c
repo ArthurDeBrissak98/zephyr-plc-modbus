@@ -16,6 +16,7 @@
 #include <zephyr/net/socket.h>
 
 #include <zephyr/posix/arpa/inet.h>
+#include <zephyr/posix/sys/time.h>
 #include <zephyr/posix/unistd.h>
 
 #include <errno.h>
@@ -30,8 +31,35 @@ LOG_MODULE_REGISTER(modbus_server, LOG_LEVEL_INF);
 /* Modbus RAW interfaces are named "RAW_0", "RAW_1", ... by the subsystem. */
 #define MODBUS_IFACE_NAME  "RAW_0"
 
+/* Unit id this server answers to (see server_param.server.unit_id). */
+#define MODBUS_SERVER_UNIT_ID  1
+
+/*
+ * A client that completes the TCP handshake and then goes silent must not be
+ * able to wedge the server. The Modbus server serves one connection at a
+ * time, so without a receive timeout a single idle peer blocks every other
+ * client (including the HMI) forever.
+ */
+#define MODBUS_RECV_TIMEOUT_MS  2000
+
+/*
+ * How long to wait for the Modbus workqueue to produce a response. This is a
+ * software round trip on the same device, so it is normally microseconds; the
+ * budget exists only so a wedged workqueue cannot stall the socket thread.
+ */
+#define MODBUS_RESPONSE_TIMEOUT_MS  1000
+
 /* Response handed over from the Modbus workqueue to the TCP thread. */
 static struct modbus_adu tx_adu;
+
+/*
+ * Guards tx_adu between the Modbus workqueue (server_raw_cb) and the TCP
+ * thread. A spinlock is used because the callback must not block: it runs on
+ * the system workqueue, which is cooperative, so a mutex taken there could
+ * stall unrelated work items.
+ */
+static struct k_spinlock tx_adu_lock;
+
 K_SEM_DEFINE(response_ready, 0, 1);
 
 /*
@@ -59,12 +87,19 @@ static struct modbus_user_callbacks mbs_cbs = {
 /*
  * Called by the Modbus subsystem (from its workqueue) once a response ADU is
  * ready. We stash it and wake the TCP thread, which owns the socket.
+ *
+ * Only the copy is done under the lock: k_sem_give() may reschedule, and a
+ * context switch must never happen while a spinlock is held.
  */
 static int server_raw_cb(const int iface, const struct modbus_adu *adu,
 			 void *user_data)
 {
+	k_spinlock_key_t key;
+
 	ARG_UNUSED(iface);
 	ARG_UNUSED(user_data);
+
+	key = k_spin_lock(&tx_adu_lock);
 
 	tx_adu.trans_id = adu->trans_id;
 	tx_adu.proto_id = adu->proto_id;
@@ -73,6 +108,8 @@ static int server_raw_cb(const int iface, const struct modbus_adu *adu,
 	tx_adu.fc = adu->fc;
 	memcpy(tx_adu.data, adu->data,
 	       MIN(adu->length, sizeof(tx_adu.data)));
+
+	k_spin_unlock(&tx_adu_lock, key);
 
 	k_sem_give(&response_ready);
 
@@ -135,24 +172,108 @@ static int modbus_tcp_reply(int client, const struct modbus_adu *adu)
 	return 0;
 }
 
+/*
+ * Read exactly @p len bytes.
+ *
+ * MSG_WAITALL only guarantees a full buffer while the connection stays open:
+ * a peer that closes early, or a socket-level timeout, yields a short
+ * positive count. Treating that as a complete frame would parse bytes that
+ * were never received, so the count is checked explicitly and the loop
+ * handles a partial read.
+ *
+ * @return 0 on success, -ENOTCONN when the peer closed, -errno otherwise,
+ *         -EAGAIN when the receive timed out.
+ */
+static int recv_exact(int sock, void *buf, size_t len)
+{
+	uint8_t *out = buf;
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t rc = recv(sock, out + done, len - done, 0);
+
+		if (rc == 0) {
+			return -ENOTCONN;
+		}
+		if (rc < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				return -EAGAIN;
+			}
+			if (errno == EINTR) {
+				continue;
+			}
+			return -errno;
+		}
+
+		done += (size_t)rc;
+	}
+
+	return 0;
+}
+
+/*
+ * Wait for the response to the transaction identified by @p trans_id.
+ *
+ * The Modbus server echoes the request's transaction id, so a response that
+ * carries a different id belongs to an earlier, already timed-out request.
+ * Such a stale response is discarded rather than delivered: replying to the
+ * current request with it would answer the wrong transaction and would
+ * permanently desynchronize the client.
+ *
+ * @return true when @p out holds the matching response.
+ */
+static bool take_response(uint16_t trans_id, struct modbus_adu *out)
+{
+	int64_t deadline = k_uptime_get() + MODBUS_RESPONSE_TIMEOUT_MS;
+
+	while (k_uptime_get() < deadline) {
+		k_timeout_t remaining = K_MSEC(deadline - k_uptime_get());
+		k_spinlock_key_t key;
+
+		if (k_sem_take(&response_ready, remaining) != 0) {
+			return false;
+		}
+
+		key = k_spin_lock(&tx_adu_lock);
+		*out = tx_adu;
+		k_spin_unlock(&tx_adu_lock, key);
+
+		if (out->trans_id == trans_id) {
+			return true;
+		}
+
+		LOG_WRN("Discarding stale response: trans_id %u, expected %u",
+			out->trans_id, trans_id);
+	}
+
+	return false;
+}
+
 static int modbus_tcp_connection(int client, int iface)
 {
 	static struct modbus_adu rx_adu;
+	struct modbus_adu resp;
 	uint8_t header[MODBUS_MBAP_AND_FC_LENGTH];
 	int rc;
 
-	rc = recv(client, header, sizeof(header), MSG_WAITALL);
-	if (rc <= 0) {
-		return (rc == 0) ? -ENOTCONN : -errno;
+	rc = recv_exact(client, header, sizeof(header));
+	if (rc < 0) {
+		return rc;
 	}
 
 	modbus_raw_get_header(&rx_adu, header);
 
 	/* rx_adu.length is the data length only (unit id and FC excluded). */
 	if (rx_adu.length > 0) {
-		rc = recv(client, rx_adu.data, rx_adu.length, MSG_WAITALL);
-		if (rc <= 0) {
-			return (rc == 0) ? -ENOTCONN : -errno;
+		if (rx_adu.length > sizeof(rx_adu.data)) {
+			LOG_WRN("Oversized ADU body: %u bytes",
+				(unsigned int)rx_adu.length);
+			return -EMSGSIZE;
+		}
+
+		rc = recv_exact(client, rx_adu.data, rx_adu.length);
+		if (rc < 0) {
+			return rc;
 		}
 	}
 
@@ -162,12 +283,28 @@ static int modbus_tcp_connection(int client, int iface)
 		return -EIO;
 	}
 
-	if (k_sem_take(&response_ready, K_MSEC(1000)) != 0) {
-		LOG_ERR("Modbus response timeout");
-		modbus_raw_set_server_failure(&tx_adu);
+	/*
+	 * The server answers unit id 0 (broadcast) and foreign unit ids with
+	 * silence by design. Waiting the full timeout for a response that will
+	 * never come would let any client stall the single connection slot, so
+	 * those frames are submitted for accounting and then dropped.
+	 */
+	if (rx_adu.unit_id != 0 && rx_adu.unit_id != MODBUS_SERVER_UNIT_ID) {
+		LOG_DBG("Ignoring frame for foreign unit id %u", rx_adu.unit_id);
+		return 0;
 	}
 
-	return modbus_tcp_reply(client, &tx_adu);
+	if (rx_adu.unit_id == 0) {
+		LOG_DBG("No reply to broadcast frame fc 0x%02x", rx_adu.fc);
+		return 0;
+	}
+
+	if (!take_response(rx_adu.trans_id, &resp)) {
+		LOG_ERR("Modbus response timeout (trans_id %u)", rx_adu.trans_id);
+		return 0;
+	}
+
+	return modbus_tcp_reply(client, &resp);
 }
 
 static void modbus_server_thread(void *arg1, void *arg2, void *arg3)
@@ -244,12 +381,36 @@ static void modbus_server_thread(void *arg1, void *arg2, void *arg3)
 
 		LOG_INF("Client connected");
 
+		/*
+		 * Bound every receive on this connection. Without it a peer
+		 * that connects and then sends nothing blocks this thread
+		 * forever, and because the server serves one client at a time
+		 * that would lock out every other Modbus client.
+		 */
+		{
+			struct timeval tv = {
+				.tv_sec = MODBUS_RECV_TIMEOUT_MS / 1000,
+				.tv_usec = (MODBUS_RECV_TIMEOUT_MS % 1000) * 1000,
+			};
+
+			if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+				       &tv, sizeof(tv)) < 0) {
+				LOG_WRN("setsockopt(SO_RCVTIMEO) failed: %d",
+					errno);
+			}
+		}
+
 		do {
 			rc = modbus_tcp_connection(client, iface);
 		} while (rc == 0);
 
 		close(client);
-		LOG_INF("Client disconnected (%d)", rc);
+
+		if (rc == -EAGAIN) {
+			LOG_INF("Client idle timeout, connection closed");
+		} else {
+			LOG_INF("Client disconnected (%d)", rc);
+		}
 	}
 }
 
