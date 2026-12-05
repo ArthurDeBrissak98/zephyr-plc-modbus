@@ -1,0 +1,156 @@
+name: Lint
+
+# Static analysis that does not need Zephyr, a compiler or a simulator, so it
+# runs in seconds and independently of the firmware build in ci.yml. A failure
+# here means the code is wrong or the checks themselves are broken, not that the
+# toolchain is unavailable.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python lint (ruff)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "ruff==0.14.2"
+
+      - name: Ruff check
+        run: python -m ruff check --output-format=github .
+
+      # `ruff format --check` is deliberately NOT run: the pre-existing tree is
+      # not format-clean (10 of 11 files differ from ruff's formatting), so
+      # such a gate would fail on arrival and would only be satisfiable by
+      # reformatting unrelated code in this change. Enable it after a dedicated
+      # formatting commit.
+
+  shell:
+    name: Shell lint (shellcheck)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      # Only error-level findings fail the build: the scripts are deliberately
+      # written to be readable and a couple of info-level notes (e.g. quoting)
+      # are acceptable, but a real bug (SC2086 word splitting, SC2181) is not.
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          mapfile -t scripts < <(git ls-files 'scripts/*.sh')
+          if [ "${#scripts[@]}" -eq 0 ]; then
+            echo "no shell scripts tracked"
+            exit 0
+          fi
+          printf 'checking: %s\n' "${scripts[@]}"
+          shellcheck --severity=error --external-sources "${scripts[@]}"
+
+  workflows:
+    name: Workflow and register map checks
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install checker dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # pyyaml lets check_ci_workflow.py validate the workflow YAML itself
+          # instead of skipping that part.
+          python -m pip install pyyaml
+
+      # The register map is duplicated across the firmware, the dashboard, the
+      # smoke test and the README; a silent mismatch makes the dashboard read
+      # the wrong registers. This runs without Zephyr or a simulator.
+      - name: Register map consistency
+        run: python scripts/check_register_map.py
+
+      # Proves the checker above actually detects drift, so a green run means
+      # something.
+      - name: Register map drift self-test
+        run: bash scripts/check_register_map_selftest.sh
+
+      - name: CI workflow structure and embedded heredocs
+        run: python scripts/check_ci_workflow.py
+
+      - name: Validate every workflow is parseable YAML
+        run: |
+          python - <<'PY'
+          import glob
+          import sys
+          import yaml
+
+          failed = False
+          for path in sorted(glob.glob(".github/workflows/*.yml")):
+              try:
+                  with open(path, encoding="utf-8") as handle:
+                      doc = yaml.safe_load(handle)
+              except yaml.YAMLError as exc:
+                  print(f"FAIL {path}: {exc}")
+                  failed = True
+                  continue
+              if not isinstance(doc, dict) or "jobs" not in doc:
+                  print(f"FAIL {path}: no jobs defined")
+                  failed = True
+                  continue
+              jobs = doc["jobs"]
+              print(f"OK   {path}: {len(jobs)} job(s): {', '.join(jobs)}")
+          sys.exit(1 if failed else 0)
+          PY
+
+  results:
+    name: Lint summary
+    runs-on: ubuntu-24.04
+    needs: [python, shell, workflows]
+    # Always run so the job reports a definite status even if one leg failed;
+    # the aggregate below then decides pass/fail.
+    if: always()
+
+    steps:
+      - name: Report
+        run: |
+          echo "python    : ${{ needs.python.result }}"
+          echo "shell     : ${{ needs.shell.result }}"
+          echo "workflows : ${{ needs.workflows.result }}"
+
+          if [ "${{ needs.python.result }}" != "success" ] \
+             || [ "${{ needs.shell.result }}" != "success" ] \
+             || [ "${{ needs.workflows.result }}" != "success" ]; then
+            echo "::error::one or more lint jobs failed"
+            exit 1
+          fi
+          echo "all lint jobs passed"

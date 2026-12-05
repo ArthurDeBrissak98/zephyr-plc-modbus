@@ -1,0 +1,37 @@
+# Lint configuration for the Python parts of this project.
+#
+# The firmware is C and is covered by the Zephyr build plus scripts/verify_p0.sh;
+# this file governs the host-side Python (host/, scripts/).
+#
+# Deliberately not "ALL": the codebase is small and the goal is to catch real
+# defects, not to churn style. The selected sets are:
+#   E4/E7/E9  - real errors (imports, statements, comparisons)
+#   F         - pyflakes: undefined names, unused imports/variables
+#   W         - warnings such as trailing whitespace in code
+#   I         - import sorting
+#   B         - bugbear: likely-bug patterns (e.g. B904 raise-without-from,
+#               B007 unused loop variable, mutable default arguments)
+#
+# `ruff check` and `ruff format --check` both run in .github/workflows/lint.yml.
+
+target-version = "py312"
+
+[lint]
+select = ["E4", "E7", "E9", "F", "W", "I", "B"]
+
+# E501 (line length) is not selected: the existing code uses long lines inside
+# docstrings and help strings on purpose, and wrapping them hurts readability.
+ignore = []
+
+[lint.per-file-ignores]
+# Tests and check scripts import the modules under test after adjusting
+# sys.path, which necessarily precedes those imports.
+"scripts/dashboard_auth_test.py" = ["E402"]
+"scripts/test_dashboard_health.py" = ["E402"]
+"scripts/test_dashboard_timeouts.py" = ["E402"]
+"scripts/test_e2e_degraded.py" = ["E402"]
+"host/dashboard.py" = ["E402"]
+
+[format]
+quote-style = "double"
+indent-style = "space"

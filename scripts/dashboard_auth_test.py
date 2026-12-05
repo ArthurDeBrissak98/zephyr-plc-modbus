@@ -38,9 +38,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "host"))
 
-from flask import Flask, jsonify  # noqa: E402
-
 import dashboard_security as security  # noqa: E402
+from flask import Flask, jsonify  # noqa: E402
 
 TOKEN = "s3cret-dashboard-token"
 REMOTE = "10.1.2.3"
@@ -134,37 +133,6 @@ class _ClientWithPeer:
 def client_for(app, remote=LOCAL, **kwargs):
     """A test client whose peer address we control."""
     return _ClientWithPeer(app.test_client(**kwargs), remote)
-
-
-def http(port, path, method="GET", token=None, cookie=None, csrf=None,
-         form=None, host=None):
-    """Return (status, body_text, headers) for one request."""
-    url = f"http://{LOCAL}:{port}{path}"
-    data = None
-    headers = {}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    if cookie:
-        headers["Cookie"] = cookie
-    if csrf:
-        headers["X-CSRF-Token"] = csrf
-    if host:
-        headers["Host"] = host
-    if form is not None:
-        data = urllib.parse.urlencode(form).encode()
-        headers["Content-Type"] = "application/x-www-form-urlencoded"
-    elif method == "POST":
-        data = b"{}"
-        headers["Content-Type"] = "application/json"
-
-    request = urllib.request.Request(url, data=data, headers=headers,
-                                     method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            return (response.status, response.read().decode(),
-                    dict(response.headers))
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode(), dict(exc.headers)
 
 
 # --------------------------------------------------------------------------
@@ -495,7 +463,7 @@ def test_login_form_hardening():
     # when the count already recorded reaches MAX_SIGN_IN_ATTEMPTS, so the
     # request that gets 429 is the (MAX + 1)-th one.
     import re
-    for attempt in range(security.MAX_SIGN_IN_ATTEMPTS + 1):
+    for _ in range(security.MAX_SIGN_IN_ATTEMPTS + 1):
         page = client.get("/login")
         csrf = re.search(r'name="csrf_token" value="([^"]+)"',
                          page.get_data(as_text=True)).group(1)

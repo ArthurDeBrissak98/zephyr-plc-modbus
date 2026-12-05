@@ -65,9 +65,11 @@ def main():
 
     for index, block in enumerate(blocks):
         lines = block.split("\n")
-        widths = [len(l) - len(l.lstrip()) for l in lines if l.strip()]
+        widths = [len(line) - len(line.lstrip()) for line in lines if line.strip()]
         indent = min(widths) if widths else 0
-        source = "\n".join(l[indent:] if len(l) >= indent else l for l in lines)
+        source = "\n".join(
+            line[indent:] if len(line) >= indent else line for line in lines
+        )
         try:
             compile(source, "<ci-heredoc-{}>".format(index), "exec")
             check("heredoc #{} compiles".format(index), True)

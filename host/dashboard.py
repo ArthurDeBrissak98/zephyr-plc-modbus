@@ -45,11 +45,13 @@ from flask import Flask, jsonify, render_template, request
 try:
     from pymodbus.client import ModbusTcpClient
 except ImportError:  # pragma: no cover
+    # `from None`: the actionable message below is the whole point, and the
+    # original ImportError traceback only adds noise.
     raise SystemExit(
         "pymodbus is not installed.\n"
         "Install the dashboard dependencies with:\n"
         "    python -m pip install -r host/requirements.txt"
-    )
+    ) from None
 
 # Authentication, sessions and CSRF for the control path. Imported from the
 # sibling module so it stays independently testable.

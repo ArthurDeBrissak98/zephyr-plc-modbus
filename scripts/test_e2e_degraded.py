@@ -49,7 +49,6 @@ def start_modbus_server(ready: threading.Event, errors: list):
 
     from pymodbus.datastore import (
         ModbusDeviceContext,
-        ModbusSequentialDataBlock,
         ModbusServerContext,
         ModbusSparseDataBlock,
     )
