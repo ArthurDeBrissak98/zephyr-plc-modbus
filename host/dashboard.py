@@ -193,7 +193,7 @@ def load_devices(path: Path) -> list[Device]:
 
     devices: list[Device] = []
     seen_ids: set[int] = set()
-    seen_bases: set[int] = set()
+    seen_windows: list[tuple[int, int, int]] = []
 
     for index, entry in enumerate(raw["devices"]):
         where = f"{path}: devices[{index}]"
@@ -222,13 +222,24 @@ def load_devices(path: Path) -> list[Device]:
 
         if device_id in seen_ids:
             raise SystemExit(f"{where}: duplicate id {device_id}")
-        # Two devices sharing a register window would silently alias each
-        # other, which is exactly the kind of bug that is hard to spot later.
-        if reg_base in seen_bases:
-            raise SystemExit(f"{where}: duplicate reg_base {reg_base}")
+
+        # Compare the whole register window, not just the base: two devices may
+        # have different bases and still overlap (bases 0 and 2 both use
+        # register 2). The firmware refuses exactly this layout with k_panic in
+        # devices_validate(), so accepting it here would validate a config the
+        # PLC will not boot from -- and would alias registers if it did.
+        low = reg_base
+        high = reg_base + REG_COMMAND
+        for other_id, other_low, other_high in seen_windows:
+            if low <= other_high and other_low <= high:
+                raise SystemExit(
+                    f"{where}: register window {low}..{high} overlaps device "
+                    f"id {other_id} ({other_low}..{other_high}); each device "
+                    f"owns reg_base+0..{REG_COMMAND}"
+                )
 
         seen_ids.add(device_id)
-        seen_bases.add(reg_base)
+        seen_windows.append((device_id, low, high))
         devices.append(Device(device_id, name, type_, reg_base))
 
     if not devices:
@@ -480,6 +491,16 @@ class DashboardState:
             self._connected = False
             self._status = STATUS_OFFLINE
             self._error = message
+
+            # The link is down, so the last per-device readings are no longer
+            # live. Keeping them made the snapshot report status="offline"
+            # while each device still said state_name="RUN" with error=None,
+            # and the UI only treats a card as offline when `error` is set --
+            # so the header said offline and the cards said RUN.
+            self._latest = [
+                {**reading, "error": message or "link down"}
+                for reading in self._latest
+            ]
 
     def snapshot(self) -> dict:
         with self._lock:

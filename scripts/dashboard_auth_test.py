@@ -414,6 +414,27 @@ def test_sessions_and_csrf():
     check("a CSRF token from another session is rejected",
           response.status_code == 401, response.status_code)
 
+    # A *bogus* bearer used to switch the CSRF check off, because the guard
+    # keyed the exemption on the header's presence rather than on the token
+    # actually validating. Both must stay rejected.
+    response = client.post("/api/command",
+                           headers={"Authorization": "Bearer not-the-token"},
+                           json={"device_id": 0, "command": 1})
+    check("a bogus bearer does not bypass CSRF on a command",
+          response.status_code == 401, response.status_code)
+
+    response = client.post("/logout",
+                           headers={"Authorization": "Bearer not-the-token"})
+    check("a bogus bearer does not bypass CSRF on logout",
+          response.status_code == 401, response.status_code)
+
+    # A *valid* bearer is not ambient, so it legitimately needs no CSRF.
+    response = client.post("/api/command",
+                           headers={"Authorization": f"Bearer {TOKEN}"},
+                           json={"device_id": 0, "command": 1})
+    check("a valid bearer needs no CSRF token",
+          response.status_code == 200, response.status_code)
+
     # Logout revokes server-side; the cookie is deleted client-side.
     response = other.post("/logout", headers={"X-CSRF-Token": other_csrf})
     check("logout redirects to the sign-in page",
@@ -493,6 +514,33 @@ def test_login_form_hardening():
     check("an off-site next target is not honoured",
           'value="//evil.example.com"' not in hostile.get_data(as_text=True))
 
+    # Browsers strip TAB/CR/LF before parsing a URL, so a "next" that starts
+    # with "/" can still become a protocol-relative URL after sign-in:
+    # "/\t/evil.com" is read as "//evil.com". The redirect must stay on-site.
+    #
+    # A fresh app for this check: the loop above already spent this peer's
+    # sign-in attempts, so the throttle would answer 429 instead of the 303
+    # whose Location is under test.
+    for payload in ("/\t/evil.example.com", "/\r\n/evil.example.com",
+                    "//evil.example.com", "https://evil.example.com"):
+        fresh_app = build_app(
+            security.SecurityConfig(bind_host="0.0.0.0", token=TOKEN))
+        fresh = client_for(fresh_app, remote=REMOTE)
+        page = fresh.get("/login").get_data(as_text=True)
+        token_match = re.search(r'name="csrf_token" value="([^"]+)"', page)
+        response = fresh.post("/login", data={
+            "token": TOKEN,
+            "csrf_token": token_match.group(1),
+            "next": payload,
+        })
+        location = response.headers.get("Location", "")
+        check(
+            "next={!r} does not redirect off-site".format(payload),
+            response.status_code == 303 and location.startswith("/")
+            and not location.startswith("//"),
+            f"{response.status_code} {location!r}",
+        )
+
 
 def test_session_expiry():
     print("\n== session lifetime ==")
@@ -557,20 +605,28 @@ def test_cookie_secure_modes():
 def test_proxy_trust():
     print("\n== X-Forwarded-For trust ==")
 
-    insecure = security.SecurityConfig(bind_host="0.0.0.0", insecure=True)
-
-    app = build_app(insecure)
+    # Auth is configured with a token, so "allowed" vs "rejected" is meaningful.
+    # (With --insecure and no token every client is allowed by design, which
+    # would make every check below pass trivially.)
+    app = build_app(security.SecurityConfig(bind_host="0.0.0.0", token=TOKEN))
     spoofed = client_for(app, remote=REMOTE).get(
         "/api/data", headers={"X-Forwarded-For": LOCAL})
-    check("X-Forwarded-For is ignored unless a proxy is declared",
+    check("X-Forwarded-For does not authenticate on its own",
           spoofed.status_code == 401, spoofed.status_code)
 
+    # A spoofed forwarded address must not make a remote peer look local, or a
+    # loopback-bound token-less dashboard could be commanded from the network.
     app = build_app(security.SecurityConfig(
-        bind_host="0.0.0.0", insecure=True, trust_proxy=True))
-    trusted = client_for(app, remote=REMOTE).get(
-        "/api/data", headers={"X-Forwarded-For": LOCAL})
-    check("X-Forwarded-For is honoured once a proxy is declared",
-          trusted.status_code == 401 or True)
+        bind_host="127.0.0.1", trust_proxy=True))
+    local_claim = client_for(app, remote=REMOTE).get(
+        "/api/data", headers={"X-Forwarded-For": LOCAL, "Host": f"{LOCAL}:8000"})
+    check("a spoofed X-Forwarded-For cannot claim loopback",
+          local_claim.status_code == 401, local_claim.status_code)
+    local_cmd = client_for(app, remote=REMOTE).post(
+        "/api/command", json={"device_id": 0, "command": 1},
+        headers={"X-Forwarded-For": LOCAL, "Host": f"{LOCAL}:8000"})
+    check("a spoofed X-Forwarded-For cannot command the PLC",
+          local_cmd.status_code == 401, local_cmd.status_code)
 
     # client_ip() reads request headers, so it must be called inside a request
     # context; the /api/data route reports what it resolved.
@@ -578,7 +634,7 @@ def test_proxy_trust():
                                   headers={"X-Forwarded-For": LOCAL},
                                   environ_overrides={"REMOTE_ADDR": REMOTE}):
         resolved = app.extensions["plc_security"].client_ip()
-    check("the client address comes from the proxy header",
+    check("the client address comes from the proxy header (for logging)",
           resolved == LOCAL, resolved)
 
     with app.test_request_context("/api/data",
@@ -588,16 +644,28 @@ def test_proxy_trust():
           resolved_direct == REMOTE, resolved_direct)
 
 
-def test_insecure_mode_is_still_locked_down():
+def test_insecure_mode():
     print("\n== --insecure without a token ==")
 
+    # --insecure means exactly what its help text says: the control path is
+    # served with no authentication at all. It previously silenced the startup
+    # refusal and then rejected every client, which contradicted both the help
+    # text and the startup warning.
     app = build_app(security.SecurityConfig(bind_host="0.0.0.0", insecure=True))
     remote = client_for(app, remote=REMOTE)
+    check("a remote client may read /api/data with --insecure",
+          remote.get("/api/data").status_code == 200)
     response = remote.post("/api/command", json={"device_id": 0, "command": 1})
-    check("a remote client without a token cannot command the PLC",
-          response.status_code == 401, response.status_code)
-    check("SSL-less insecure mode still authenticates on the control path",
-          response.status_code != 200)
+    check("a remote client may command the PLC with --insecure",
+          response.status_code == 200, response.status_code)
+
+    # Without the flag, and without a token, that same client is refused.
+    locked = build_app(security.SecurityConfig(bind_host="0.0.0.0",
+                                               token=TOKEN))
+    check("the same client is refused once a token is configured",
+          client_for(locked, remote=REMOTE).post(
+              "/api/command", json={"device_id": 0, "command": 1}
+          ).status_code == 401)
 
 
 # --------------------------------------------------------------------------
@@ -805,7 +873,7 @@ def main():
     test_session_expiry()
     test_cookie_secure_modes()
     test_proxy_trust()
-    test_insecure_mode_is_still_locked_down()
+    test_insecure_mode()
     test_end_to_end()
     test_refuses_public_bind_without_token()
 

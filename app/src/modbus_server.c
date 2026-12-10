@@ -34,6 +34,9 @@ LOG_MODULE_REGISTER(modbus_server, LOG_LEVEL_INF);
 /* Unit id this server answers to (see server_param.server.unit_id). */
 #define MODBUS_SERVER_UNIT_ID  1
 
+/* Modbus/TCP protocol identifier; every valid ADU carries zero. */
+#define MODBUS_ADU_PROTO_ID  0
+
 /*
  * A client that completes the TCP handshake and then goes silent must not be
  * able to wedge the server. The Modbus server serves one connection at a
@@ -46,8 +49,25 @@ LOG_MODULE_REGISTER(modbus_server, LOG_LEVEL_INF);
  * How long to wait for the Modbus workqueue to produce a response. This is a
  * software round trip on the same device, so it is normally microseconds; the
  * budget exists only so a wedged workqueue cannot stall the socket thread.
+ *
+ * This wait is only entered for frames that must produce a reply. Frames the
+ * subsystem rejects (bad protocol id, oversized body) and frames that are
+ * answered with silence (broadcast, foreign unit id) never reach it -- see
+ * modbus_tcp_connection(). Waiting here for a reply that can never arrive is
+ * what previously let one client occupy the single connection slot
+ * indefinitely by sending one such frame per receive timeout.
  */
 #define MODBUS_RESPONSE_TIMEOUT_MS  1000
+
+/*
+ * Longest a single connection may hold the one connection slot, measured from
+ * accept(). The per-receive timeout only bounds silence; without this cap a
+ * client that keeps sending frames -- valid, malformed or broadcast -- keeps
+ * the slot forever and starves every other client. A legitimate client (the
+ * dashboard opens one connection per transaction, the smoke test a handful)
+ * never comes close.
+ */
+#define MODBUS_CONNECTION_BUDGET_MS  10000
 
 /* Response handed over from the Modbus workqueue to the TCP thread. */
 static struct modbus_adu tx_adu;
@@ -263,40 +283,53 @@ static int modbus_tcp_connection(int client, int iface)
 
 	modbus_raw_get_header(&rx_adu, header);
 
-	/* rx_adu.length is the data length only (unit id and FC excluded). */
-	if (rx_adu.length > 0) {
-		if (rx_adu.length > sizeof(rx_adu.data)) {
-			LOG_WRN("Oversized ADU body: %u bytes",
-				(unsigned int)rx_adu.length);
-			return -EMSGSIZE;
-		}
+	/*
+	 * Reject locally everything the Modbus subsystem would drop. Each of
+	 * these frames produces no reply, so waiting for one below would burn
+	 * the whole response timeout and hand a client a cheap way to occupy
+	 * the single connection slot.
+	 */
+	if (rx_adu.proto_id != MODBUS_ADU_PROTO_ID) {
+		LOG_WRN("Unsupported Modbus protocol id %u, frame dropped",
+			rx_adu.proto_id);
+		return -EPROTO;
+	}
 
+	/* rx_adu.length is the data length only (unit id and FC excluded). */
+	if (rx_adu.length > sizeof(rx_adu.data)) {
+		LOG_WRN("Oversized ADU body: %u bytes",
+			(unsigned int)rx_adu.length);
+		return -EMSGSIZE;
+	}
+
+	if (rx_adu.length > 0) {
 		rc = recv_exact(client, rx_adu.data, rx_adu.length);
 		if (rc < 0) {
 			return rc;
 		}
 	}
 
-	rc = modbus_raw_submit_rx(iface, &rx_adu);
-	if (rc < 0) {
-		LOG_ERR("Failed to submit raw ADU: %d", rc);
-		return -EIO;
-	}
-
 	/*
 	 * The server answers unit id 0 (broadcast) and foreign unit ids with
-	 * silence by design. Waiting the full timeout for a response that will
-	 * never come would let any client stall the single connection slot, so
-	 * those frames are submitted for accounting and then dropped.
+	 * silence by design. Submit them for accounting, then carry on without
+	 * waiting for a response that is never produced.
 	 */
 	if (rx_adu.unit_id != 0 && rx_adu.unit_id != MODBUS_SERVER_UNIT_ID) {
 		LOG_DBG("Ignoring frame for foreign unit id %u", rx_adu.unit_id);
+		(void)modbus_raw_submit_rx(iface, &rx_adu);
 		return 0;
 	}
 
 	if (rx_adu.unit_id == 0) {
 		LOG_DBG("No reply to broadcast frame fc 0x%02x", rx_adu.fc);
+		(void)modbus_raw_submit_rx(iface, &rx_adu);
 		return 0;
+	}
+
+	rc = modbus_raw_submit_rx(iface, &rx_adu);
+	if (rc < 0) {
+		LOG_ERR("Failed to submit raw ADU: %d", rc);
+		return -EIO;
 	}
 
 	if (!take_response(rx_adu.trans_id, &resp)) {
@@ -369,6 +402,7 @@ static void modbus_server_thread(void *arg1, void *arg2, void *arg3)
 	while (1) {
 		struct sockaddr_in client_addr;
 		socklen_t client_addr_len = sizeof(client_addr);
+		int64_t conn_deadline;
 		int client;
 		int rc;
 
@@ -400,14 +434,29 @@ static void modbus_server_thread(void *arg1, void *arg2, void *arg3)
 			}
 		}
 
+		/*
+		 * The receive timeout only bounds silence. Cap the total time one
+		 * connection may occupy the slot, so a client that keeps sending
+		 * frames -- however well formed -- cannot starve the others.
+		 */
+		conn_deadline = k_uptime_get() + MODBUS_CONNECTION_BUDGET_MS;
+
 		do {
 			rc = modbus_tcp_connection(client, iface);
+
+			if (rc == 0 && k_uptime_get() > conn_deadline) {
+				LOG_WRN("Connection exceeded its %d ms budget, "
+					"closing", MODBUS_CONNECTION_BUDGET_MS);
+				rc = -ETIMEDOUT;
+			}
 		} while (rc == 0);
 
 		close(client);
 
 		if (rc == -EAGAIN) {
 			LOG_INF("Client idle timeout, connection closed");
+		} else if (rc == -ETIMEDOUT) {
+			LOG_INF("Client connection budget exhausted");
 		} else {
 			LOG_INF("Client disconnected (%d)", rc);
 		}

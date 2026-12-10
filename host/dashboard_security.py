@@ -281,17 +281,42 @@ class SecurityManager:
         return self.config.has_token
 
     def token_matches(self, candidate: object) -> bool:
-        """Constant-time token comparison, so failures leak no timing signal."""
+        """Constant-time token comparison, so failures leak no timing signal.
+
+        The comparison is done on UTF-8 bytes rather than on ``str``:
+        ``hmac.compare_digest`` raises ``TypeError`` for non-ASCII strings, and
+        an unauthenticated client could otherwise turn a bad credential into an
+        HTTP 500 -- which also bypassed the sign-in throttle, because the
+        exception fired before the failure was counted.
+        """
         expected = self.config.token
         if not expected or not isinstance(candidate, str):
             return False
-        return hmac.compare_digest(candidate, expected)
+
+        try:
+            return hmac.compare_digest(
+                candidate.encode("utf-8"), expected.encode("utf-8")
+            )
+        except (TypeError, UnicodeError):
+            return False
 
     def extract_bearer(self) -> str | None:
         header = request.headers.get(TOKEN_HEADER, "")
         if not header.lower().startswith(BEARER_PREFIX):
             return None
         return header[len(BEARER_PREFIX):].strip() or None
+
+    def has_valid_bearer(self) -> bool:
+        """Whether the request carries a bearer token that actually validates.
+
+        CSRF is skipped for bearer-authenticated requests on the grounds that a
+        token is not ambient -- a third-party page cannot make the browser send
+        one. That reasoning only holds if the token is *valid*: keying the
+        exemption off the mere presence of the header let any client disable
+        the CSRF check with ``Authorization: Bearer garbage``.
+        """
+        bearer = self.extract_bearer()
+        return bearer is not None and self.token_matches(bearer)
 
     def _presented_tokens(self) -> list[str]:
         """Every token the request offers, in the order we trust them."""
@@ -330,6 +355,13 @@ class SecurityManager:
         if self.current_session() is not None:
             return True
 
+        # ``--insecure`` exists to run with the control path deliberately
+        # unauthenticated. Without this branch the flag only silenced the
+        # startup check and then refused everybody -- including the operator's
+        # own machine -- while the log claimed the opposite.
+        if self.config.insecure and not self.has_token:
+            return True
+
         if self.has_token:
             return False
 
@@ -354,12 +386,23 @@ class SecurityManager:
         return request.remote_addr or ""
 
     def _is_local_request(self) -> bool:
-        if is_loopback_host(self.client_ip()):
+        """Whether the TCP peer is this machine.
+
+        Deliberately uses ``request.remote_addr`` and never ``client_ip()``:
+        the latter consults ``X-Forwarded-For`` when ``--trust-proxy`` is set,
+        and that header is client-controlled. Deciding "this is the local
+        operator" from it let a remote client send
+        ``X-Forwarded-For: 127.0.0.1`` and command the PLC on a loopback-bound,
+        token-less dashboard -- the exact opposite of what this rule is for.
+        ``client_ip()`` remains the right source for logging and throttling.
+        """
+        peer = request.remote_addr or ""
+        if is_loopback_host(peer):
             return True
-        # A loopback-bound socket is only reachable from this machine, so an
-        # unparsable peer address is treated as local rather than locking the
+        # A loopback-bound socket is only reachable from this machine, so a
+        # missing peer address is treated as local rather than locking the
         # operator out of their own dashboard.
-        return not request.remote_addr
+        return not peer
 
     def host_header_allowed(self) -> bool:
         """DNS-rebinding guard for the credential-less loopback mode.
@@ -563,8 +606,22 @@ class SecurityManager:
     # -- endpoints --------------------------------------------------------
 
     def safe_next(self) -> str:
-        """Requested post-sign-in destination, restricted to this dashboard."""
+        """Requested post-sign-in destination, restricted to this dashboard.
+
+        A target is accepted only when it is a path on this site. ``//host``
+        and absolute URLs are rejected explicitly, and so is any control
+        character: browsers strip TAB, CR and LF from a URL before parsing it,
+        so ``/\\t/evil.com`` would become the protocol-relative ``//evil.com``
+        and send the operator off-site straight after authenticating. Werkzeug
+        only refuses CR/LF in ``Location``, not TAB.
+        """
         target = request.values.get("next", "") or ""
+
+        if any(ch < " " or ch == "\x7f" or ch == "\\" for ch in target):
+            log.warning("Refusing next target with control characters: %r",
+                        target)
+            return "/"
+
         if target.startswith("/") and not target.startswith("//"):
             return target
         return "/"
@@ -684,10 +741,14 @@ def install(app: Flask, config: SecurityConfig,
             # token is not ambient, and the no-token loopback workflow has no
             # session to bind a token to -- there the JSON content-type
             # requirement is what keeps cross-site POSTs out.
+            #
+            # The exemption is keyed on a *valid* bearer, not on the header's
+            # presence: `Authorization: Bearer <garbage>` must not be able to
+            # switch the CSRF check off for a cookie-borne session.
             session = manager.current_session()
 
             if (manager.is_state_change(request.method)
-                    and not manager.extract_bearer()
+                    and not manager.has_valid_bearer()
                     and session is not None
                     and not manager.csrf_ok(session)):
                 reason = (f"missing or invalid {CSRF_HEADER} for a "
