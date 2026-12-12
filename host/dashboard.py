@@ -746,11 +746,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         default=security_env["trust_proxy"],
                         help="Trust X-Forwarded-For/-Proto from a reverse "
                              "proxy (env DASHBOARD_TRUST_PROXY)")
+    parser.add_argument("--trusted-proxy", action="append", default=None,
+                        metavar="IP",
+                        help="Peer address of a trusted reverse proxy; repeat "
+                             "for several (env DASHBOARD_TRUSTED_PROXIES). "
+                             "Forwarded headers are only honoured from these "
+                             "peers")
     parser.add_argument("--insecure", action="store_true",
                         default=security_env["insecure"],
                         help="Serve the control path with no authentication "
                              "even on a non-loopback bind (UNSAFE)")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.trusted_proxy is None:
+        # No --trusted-proxy on the command line: fall back to the
+        # comma-separated DASHBOARD_TRUSTED_PROXIES environment setting.
+        args.trusted_proxy = list(security_env["trusted_proxies"])
+    return args
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -785,6 +796,7 @@ def main(argv: list[str] | None = None) -> None:
         session_ttl=args.session_ttl,
         cookie_secure=args.cookie_secure,
         trust_proxy=args.trust_proxy,
+        trusted_proxies=tuple(args.trusted_proxy),
         insecure=args.insecure,
     )
     install_security(app, security_config)

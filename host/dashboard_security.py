@@ -206,6 +206,11 @@ class SecurityConfig:
     session_ttl: float = DEFAULT_SESSION_TTL
     cookie_secure: str = "auto"
     trust_proxy: bool = False
+    # Peer addresses (exact IPs) of the reverse proxies whose forwarded
+    # headers are honoured. Empty means no peer is trusted: with
+    # ``trust_proxy`` set but no addresses declared, X-Forwarded-For/-Proto
+    # are ignored rather than accepted from anyone.
+    trusted_proxies: tuple[str, ...] = ()
     insecure: bool = False
 
     @property
@@ -373,10 +378,11 @@ class SecurityManager:
         """Origin address of the request.
 
         ``X-Forwarded-For`` is only consulted when the operator has declared a
-        reverse proxy in front of the dashboard; otherwise the header is just
-        something the client made up.
+        reverse proxy in front of the dashboard *and* the TCP peer is one of
+        the declared proxy addresses; otherwise the header is just something
+        the client made up.
         """
-        if self.config.trust_proxy:
+        if self.config.trust_proxy and self._from_trusted_proxy():
             forwarded = request.headers.get("X-Forwarded-For", "")
             if forwarded:
                 # Left-most entry is the original client when each proxy
@@ -384,6 +390,20 @@ class SecurityManager:
                 return forwarded.split(",")[0].strip()
 
         return request.remote_addr or ""
+
+    def _from_trusted_proxy(self) -> bool:
+        """Whether the TCP peer is one of the operator-declared proxy addresses.
+
+        Forwarded headers are only meaningful from a peer the operator has
+        named as a proxy (``--trusted-proxy`` / ``DASHBOARD_TRUSTED_PROXIES``).
+        A client connecting directly to the dashboard can set
+        ``X-Forwarded-For``/``X-Forwarded-Proto`` to anything; trusting those
+        from any peer let a remote client spoof its origin and, for the
+        proto header, get a Secure cookie the browser then refused to send
+        back over plain HTTP.
+        """
+        peer = request.remote_addr or ""
+        return bool(peer) and peer in self.config.trusted_proxies
 
     def _is_local_request(self) -> bool:
         """Whether the TCP peer is this machine.
@@ -826,8 +846,15 @@ def config_from_env(environ=None) -> dict:
         ),
         "cookie_secure": (env.get("DASHBOARD_COOKIE_SECURE", "auto") or "auto").lower(),
         "trust_proxy": _env_flag(env.get("DASHBOARD_TRUST_PROXY")),
+        "trusted_proxies": _env_list(env.get("DASHBOARD_TRUSTED_PROXIES")),
         "insecure": _env_flag(env.get("DASHBOARD_INSECURE")),
     }
+
+
+def _env_list(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    return tuple(part.strip() for part in str(value).split(",") if part.strip())
 
 
 def _env_flag(value: object) -> bool:

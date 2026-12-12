@@ -196,16 +196,20 @@ def test_config():
         "DASHBOARD_AUTH_TOKEN": TOKEN,
         "DASHBOARD_SESSION_TTL": "60",
         "DASHBOARD_TRUST_PROXY": "1",
+        "DASHBOARD_TRUSTED_PROXIES": "10.0.0.1, 10.0.0.2",
         "DASHBOARD_COOKIE_SECURE": "Always",
     })
     check("environment security settings are parsed",
           env["token"] == TOKEN and env["session_ttl"] == 60.0
-          and env["trust_proxy"] is True and env["cookie_secure"] == "always",
+          and env["trust_proxy"] is True
+          and env["trusted_proxies"] == ("10.0.0.1", "10.0.0.2")
+          and env["cookie_secure"] == "always",
           env)
 
     default_env = security.config_from_env({})
     check("security defaults are safe",
           default_env["token"] is None and default_env["trust_proxy"] is False
+          and default_env["trusted_proxies"] == ()
           and default_env["insecure"] is False
           and default_env["cookie_secure"] == "auto", default_env)
 
@@ -589,7 +593,7 @@ def test_cookie_secure_modes():
     # Behind a declared TLS-terminating proxy the cookie is marked Secure.
     app = build_app(security.SecurityConfig(
         bind_host="0.0.0.0", token=TOKEN, cookie_secure="auto",
-        trust_proxy=True))
+        trust_proxy=True, trusted_proxies=(REMOTE,)))
     client = client_for(app, remote=REMOTE)
     page = client.get("/login", headers={"X-Forwarded-Proto": "https"})
     import re
@@ -599,6 +603,22 @@ def test_cookie_secure_modes():
                            data={"token": TOKEN, "csrf_token": csrf})
     check("a trusted HTTPS proxy yields a Secure cookie",
           "Secure" in response.headers.get("Set-Cookie", ""),
+          response.headers.get("Set-Cookie", ""))
+
+    # The same header from a peer that is not a declared proxy is ignored:
+    # a direct client must not be able to claim https and get a Secure cookie
+    # the browser then refuses to send back over plain HTTP.
+    app = build_app(security.SecurityConfig(
+        bind_host="0.0.0.0", token=TOKEN, cookie_secure="auto",
+        trust_proxy=True))
+    client = client_for(app, remote=REMOTE)
+    page = client.get("/login", headers={"X-Forwarded-Proto": "https"})
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"',
+                     page.get_data(as_text=True)).group(1)
+    response = client.post("/login", headers={"X-Forwarded-Proto": "https"},
+                           data={"token": TOKEN, "csrf_token": csrf})
+    check("an undeclared peer cannot claim https for a Secure cookie",
+          "Secure" not in response.headers.get("Set-Cookie", ""),
           response.headers.get("Set-Cookie", ""))
 
 
@@ -617,7 +637,7 @@ def test_proxy_trust():
     # A spoofed forwarded address must not make a remote peer look local, or a
     # loopback-bound token-less dashboard could be commanded from the network.
     app = build_app(security.SecurityConfig(
-        bind_host="127.0.0.1", trust_proxy=True))
+        bind_host="127.0.0.1", trust_proxy=True, trusted_proxies=(REMOTE,)))
     local_claim = client_for(app, remote=REMOTE).get(
         "/api/data", headers={"X-Forwarded-For": LOCAL, "Host": f"{LOCAL}:8000"})
     check("a spoofed X-Forwarded-For cannot claim loopback",
@@ -642,6 +662,17 @@ def test_proxy_trust():
         resolved_direct = app.extensions["plc_security"].client_ip()
     check("without the header the peer address is used",
           resolved_direct == REMOTE, resolved_direct)
+
+    # With no proxy addresses declared, forwarded headers from any peer are
+    # ignored -- the peer address wins even when trust_proxy is set.
+    app = build_app(security.SecurityConfig(
+        bind_host="0.0.0.0", token=TOKEN, trust_proxy=True))
+    with app.test_request_context("/api/data",
+                                  headers={"X-Forwarded-For": LOCAL},
+                                  environ_overrides={"REMOTE_ADDR": REMOTE}):
+        resolved_undeclared = app.extensions["plc_security"].client_ip()
+    check("an undeclared peer cannot spoof its address via X-Forwarded-For",
+          resolved_undeclared == REMOTE, resolved_undeclared)
 
 
 def test_insecure_mode():
