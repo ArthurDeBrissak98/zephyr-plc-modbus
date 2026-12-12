@@ -582,13 +582,19 @@ class SecurityManager:
         ``auto`` follows the scheme the request arrived with, so an HTTPS
         reverse proxy (declared with ``--trust-proxy``) yields a Secure cookie
         while plain-HTTP loopback use still works.
+
+        ``X-Forwarded-Proto`` is only honoured from a *peer that is itself the
+        declared proxy*. Trusting it from any peer let a client speaking plain
+        HTTP to the dashboard claim ``https`` and get a Secure cookie, which the
+        browser then refused to send back over HTTP -- signing the operator out
+        on every request.
         """
         mode = (self.config.cookie_secure or "auto").lower()
         if mode == "always":
             return True
         if mode == "never":
             return False
-        if self.config.trust_proxy:
+        if self.config.trust_proxy and self._from_trusted_proxy():
             proto = request.headers.get("X-Forwarded-Proto", "")
             if proto:
                 return proto.split(",")[0].strip().lower() == "https"
